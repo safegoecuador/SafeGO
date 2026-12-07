@@ -1,0 +1,2 @@
+# Firebase web config is local and should not be committed.
+/android/app/assets/www/firebase-config.js

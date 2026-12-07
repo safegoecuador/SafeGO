@@ -1,13 +1,13 @@
 # Cuentas Firebase de SafeGo
 
-La app usa Firebase Authentication para iniciar sesión y Cloud Functions/Firestore para perfiles e invitaciones. La app web ya contiene la configuración de Firebase y esta carpeta apunta al mismo proyecto para los despliegues. Las cuentas funcionarán cuando completes la configuración en Firebase Console y despliegues las reglas y funciones.
+La app usa Firebase Authentication para iniciar sesión y Cloud Functions/Firestore para perfiles e invitaciones. La configuración web local se mantiene fuera de GitHub; esta carpeta apunta al proyecto Firebase para los despliegues.
 
 ## Preparar el proyecto
 
-1. Verifica que tienes acceso al proyecto indicado en `../app/assets/www/firebase-config.js`. `.firebaserc` lo selecciona para los comandos de despliegue. Si vas a usar otro proyecto, actualiza ambos archivos con su configuración.
+1. Verifica que tienes acceso al proyecto seleccionado en `.firebaserc`. Si vas a usar otro proyecto, actualiza ese archivo.
 2. Activa **Authentication > Email/Password** y configura **Password policy** para exigir 12 caracteres, mayúsculas, minúsculas, números y caracteres no alfanuméricos. Crea la base de datos de **Cloud Firestore**. Elige la ubicación al crearla; no se puede cambiar después. Las Cloud Functions aplican la misma política al registrar cuentas.
 3. En **Authentication > Settings > Authorized domains**, añade `appassets.androidplatform.net` para la WebView Android. Para pruebas locales, añade también `localhost` y `127.0.0.1`.
-4. La configuración pública de la aplicación web ya está en `../app/assets/www/firebase-config.js` (`apiKey`, `authDomain`, `projectId` y `appId`). Estos valores identifican el proyecto; no pongas aquí una clave privada ni un archivo de cuenta de servicio.
+4. Copia `../app/assets/www/firebase-config.example.js` como `../app/assets/www/firebase-config.js` y completa `apiKey`, `authDomain`, `projectId` y `appId` con la configuración de tu app web. El archivo real está ignorado por Git. La API key web identifica el proyecto; no pongas aquí una clave privada ni un archivo de cuenta de servicio.
 5. Instala Firebase CLI, entra al proyecto y despliega desde esta carpeta:
 
 ```bash
