@@ -131,6 +131,7 @@
     avoid: {}
   };
   var S;
+  var ACTIVE_STATE_UID = null;
   function defaultState() {
     return {
       v: 1, onboarded: false, role: 'estudiante',
@@ -141,10 +142,14 @@
       stats: { autoNotices: 0, manualNotices: 0 }
     };
   }
-  function loadState() {
+  function loadState(userId) {
     var raw = null;
-    try { if (IS_NATIVE && N.loadState) raw = N.loadState(); } catch (e) { raw = null; }
-    if (!raw) { try { raw = localStorage.getItem('ts_state'); } catch (e) { raw = null; } }
+    if (userId) {
+      try { raw = localStorage.getItem('ts_state_' + userId); } catch (e) { raw = null; }
+    } else {
+      try { if (IS_NATIVE && N.loadState) raw = N.loadState(); } catch (e) { raw = null; }
+      if (!raw) { try { raw = localStorage.getItem('ts_state'); } catch (e) { raw = null; } }
+    }
     var st = defaultState();
     if (raw) {
       try {
@@ -172,13 +177,137 @@
     var doSave = function () {
       if (S.history.length > 200) S.history = S.history.slice(0, 200);
       var json = JSON.stringify(S);
-      try { localStorage.setItem('ts_state', json); } catch (e) { /* almacenamiento lleno o bloqueado */ }
-      try { if (IS_NATIVE && N.saveState) N.saveState(json); } catch (e) { /* ignorar */ }
+      var userId = ACTIVE_STATE_UID || (AuthService && AuthService.user && AuthService.user.uid);
+      if (userId) {
+        try { localStorage.setItem('ts_state_' + userId, json); } catch (e) { /* almacenamiento lleno o bloqueado */ }
+      } else {
+        try { localStorage.setItem('ts_state', json); } catch (e) { /* almacenamiento lleno o bloqueado */ }
+        try { if (IS_NATIVE && N.saveState) N.saveState(json); } catch (e) { /* ignorar */ }
+      }
     };
     if (now) doSave(); else saveTimer = setTimeout(doSave, 250);
   }
 
-  /* ---------------- Puente nativo con alternativas web ---------------- */
+  /* ---------------- Cuentas Firebase ---------------- */
+  var AuthService = {
+    ready: false,
+    configured: false,
+    user: null,
+    profile: null,
+    error: '',
+    auth: null,
+    db: null,
+    functions: null,
+    onState: null,
+    activatingUid: '',
+    activationPromise: null,
+    init: function (onState) {
+      var config = window.SAFEGO_FIREBASE_CONFIG || {};
+      this.onState = onState;
+      this.configured = !!(window.firebase && config.apiKey && config.authDomain && config.projectId && config.appId);
+      if (!this.configured) {
+        this.ready = true;
+        this.error = 'Completa firebase-config.js y despliega las funciones de Firebase para activar las cuentas.';
+        onState(null, null, this.error);
+        return;
+      }
+      try {
+        if (!firebase.apps.length) firebase.initializeApp(config);
+        this.auth = firebase.auth();
+        this.db = firebase.firestore();
+        this.functions = firebase.app().functions('southamerica-east1');
+        var self = this;
+        this.auth.onAuthStateChanged(function (user) {
+          if (!user) {
+            self.user = null;
+            self.profile = null;
+            self.ready = true;
+            self.error = '';
+            onState(null, null, '');
+            return;
+          }
+          self.activate(user).catch(function (error) {
+            var message = error.message || 'No se pudo cargar el perfil.';
+            self.error = message;
+            console.error('No se pudo activar el perfil SafeGo:', error);
+            self.auth.signOut().then(function () {
+              toast(message, 5000);
+            }, function (signOutError) {
+              console.error('No se pudo cerrar la sesión sin perfil:', signOutError);
+              toast(message, 5000);
+            });
+          });
+        }, function (error) {
+          self.ready = true;
+          self.error = error.message || 'No se pudo comprobar la sesión.';
+          onState(null, null, self.error);
+        });
+      } catch (error) {
+        this.ready = true;
+        this.configured = false;
+        this.error = error.message || 'No se pudo iniciar Firebase.';
+        onState(null, null, this.error);
+      }
+    },
+    activate: function (user) {
+      var self = this;
+      if (this.user && this.user.uid === user.uid && this.profile) return Promise.resolve(this.profile);
+      if (this.activatingUid === user.uid && this.activationPromise) return this.activationPromise;
+      this.activatingUid = user.uid;
+      this.activationPromise = this.db.collection('users').doc(user.uid).get().then(function (snapshot) {
+        if (!snapshot.exists) throw new Error('La cuenta no tiene un perfil SafeGo. Vuelve a registrarte o contacta al equipo.');
+        var profile = snapshot.data();
+        if (['parent', 'student', 'adult'].indexOf(profile.role) < 0 || !profile.name) throw new Error('El perfil de la cuenta no es válido. Contacta al equipo SafeGo.');
+        self.user = user;
+        self.profile = profile;
+        self.ready = true;
+        self.error = '';
+        self.onState(user, self.profile, '');
+        return self.profile;
+      });
+      return this.activationPromise.then(function (profile) {
+        self.activatingUid = '';
+        self.activationPromise = null;
+        return profile;
+      }, function (error) {
+        self.activatingUid = '';
+        self.activationPromise = null;
+        throw error;
+      });
+    },
+    call: function (name, data) {
+      if (!this.configured || !this.functions) return Promise.reject(new Error(this.error || 'Firebase no está configurado.'));
+      return this.functions.httpsCallable(name)(data || {}).then(function (result) { return result.data; });
+    },
+    register: function (functionName, profileData, email, password) {
+      var self = this;
+      if (!this.configured) return Promise.reject(new Error(this.error || 'Firebase no está configurado.'));
+      var registration = Object.assign({}, profileData, { email: email, password: password });
+      return this.call(functionName, registration).then(function (result) {
+        if (!result || !result.customToken) throw new Error('El servidor no pudo iniciar la sesión.');
+        return self.auth.signInWithCustomToken(result.customToken).then(function (credential) {
+          return self.activate(credential.user).then(function () { return result; });
+        });
+      });
+    },
+    signIn: function (email, password) {
+      if (!this.configured) return Promise.reject(new Error(this.error || 'Firebase no está configurado.'));
+      return this.auth.signInWithEmailAndPassword(email, password);
+    },
+    resetPassword: function (email) {
+      if (!this.configured) return Promise.reject(new Error(this.error || 'Firebase no está configurado.'));
+      return this.auth.sendPasswordResetEmail(email);
+    },
+    signOut: function () {
+      return this.auth ? this.auth.signOut() : Promise.resolve();
+    },
+    listChildren: function () {
+      if (!this.user || !this.profile || this.profile.role !== 'parent') return Promise.resolve([]);
+      return this.db.collection('children').where('parentUid', '==', this.user.uid).get().then(function (snapshot) {
+        return snapshot.docs.map(function (doc) { return Object.assign({ id: doc.id }, doc.data()); });
+      });
+    }
+  };  /* ---------------- Puente nativo con alternativas web ---------------- */
   var callbacks = {};
   var cbSeq = 0;
   function registerCb(fn, timeoutMs, onTimeout) {
@@ -840,6 +969,10 @@
       var raw = call('tripStatus');
       var st = null;
       try { st = raw ? JSON.parse(raw) : null; } catch (e) { st = null; }
+      if (st && st.running && (!S.trip || S.trip.status !== 'running')) {
+        call('tripAction', 'cancel');
+        return;
+      }
       if (st && st.events && st.events.length) {
         // Eventos ocurridos mientras la interfaz estaba cerrada
         st.events.forEach(function (ev) { Trip.onNativeEvent(ev); });
@@ -978,6 +1111,7 @@
     if (!$('#sosOverlay').classList.contains('hidden')) { $('#sosCancel').click(); return true; }
     if (sheetOpen) { closeSheet(); return true; }
     if ($('#tutorial')) { Tutorial.close(); return true; }
+    if (!AuthService.user && AccountUi.screen !== 'welcome') { AccountUi.back(); render(); return true; }
     if (!S.onboarded && onbStep > 0) {
       onbStep = (onbStep === 5 && onbDraft.role === 'familia') ? 3 : onbStep - 1;
       render(); return true;
@@ -999,7 +1133,8 @@
   function render() {
     applyTheme();
     var view = $('#view');
-    var onb = !S.onboarded;
+    var signedOut = !AuthService.user;
+    var onb = signedOut || !S.onboarded;
     $('#tabs').classList.toggle('hidden', onb);
     $('#sosTop').classList.toggle('hidden', onb);
     $$('#tabs .tab').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-tab') === currentTab); });
@@ -1009,9 +1144,10 @@
     else if (dot) dot.remove();
     document.body.classList.toggle('discreet', !!S.settings.discreet);
 
-    var name = onb ? 'onboarding' : (stack.length ? stack[stack.length - 1] : currentTab);
+    var name = signedOut ? 'auth' : (onb ? 'onboarding' : (stack.length ? stack[stack.length - 1] : currentTab));
     var v = VIEWS[name] || VIEWS.home;
-    $('#backBtn').classList.toggle('hidden', !(stack.length || (onb && onbStep > 0)));
+    var authBack = signedOut && AccountUi.screen !== 'welcome';
+    $('#backBtn').classList.toggle('hidden', signedOut ? !authBack : !(stack.length || (onb && onbStep > 0)));
     $('#title').textContent = v.title ? v.title() : 'SafeGo';
     Map.onClick = null;
     Map.mount(null);
@@ -1050,21 +1186,345 @@
     else document.documentElement.setAttribute('data-theme', t);
   }
 
-  /* ---------------- Bienvenida ---------------- */
+  /* ---------------- Acceso y cuentas ---------------- */
+  var AccountUi = {
+    screen: 'welcome',
+    role: '',
+    invites: [],
+    children: [],
+    values: {},
+    nextChildId: 2,
+    back: function () {
+      if (this.screen === 'register' && this.role) {
+        this.role = '';
+        this.children = [];
+      } else {
+        this.screen = 'welcome';
+        this.role = '';
+      }
+      this.values = {};
+    },
+    errorText: function (error) {
+      var code = error && error.code || '';
+      if (code === 'auth/invalid-email' || code === 'functions/invalid-argument') return error.message || 'Revisa los datos ingresados.';
+      if (code === 'auth/email-already-in-use' || code === 'functions/already-exists') return 'Ese correo ya tiene una cuenta. Inicia sesión.';
+      if (code === 'auth/weak-password') return 'La contraseña debe tener 12 caracteres o más, con mayúscula, minúscula, número y símbolo.';
+      if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') return 'Correo o contraseña incorrectos.';
+      if (code === 'auth/too-many-requests') return 'Hubo varios intentos. Espera un momento y vuelve a probar.';
+      if (code.indexOf('functions/') === 0 && error && error.message) return error.message;
+      return error && error.message || 'No se pudo completar la solicitud. Revisa tu conexión e inténtalo de nuevo.';
+    },
+    strongPassword: function (password) {
+      return typeof password === 'string' && password.length >= 12 && password.length <= 128
+        && /[a-z]/.test(password) && /[A-Z]/.test(password) && /\d/.test(password) && /[^A-Za-z0-9\s]/.test(password);
+    },
+    formField: function (label, id, type, placeholder, autocomplete) {
+      return '<label class="field"><span>' + label + '</span><input class="input" id="' + id + '" type="' + type + '"' +
+        (placeholder ? ' placeholder="' + placeholder + '"' : '') + (autocomplete ? ' autocomplete="' + autocomplete + '"' : '') +
+        ' value="' + esc(this.values[id] || '') + '" required></label>';
+    },
+    childFields: function () {
+      if (!this.children.length) this.children.push({ id: 1 });
+      return this.children.map(function (child, index) {
+        return '<div class="auth-child-row"><div class="row between"><b>Hijo/a ' + (index + 1) + '</b>' +
+          (index ? '<button class="icon-btn" type="button" data-remove-child="' + child.id + '" aria-label="Quitar hijo/a">' + icon('trash') + '</button>' : '') + '</div>' +
+          '<label class="field"><span>Nombre completo</span><input class="input" id="childName' + child.id + '" type="text" placeholder="Ej.: Mateo Pérez" autocomplete="name" value="' + esc(child.name || '') + '" required></label>' +
+          '<label class="field"><span>Correo personal</span><input class="input" id="childEmail' + child.id + '" type="email" placeholder="hijo@correo.com" autocomplete="email" value="' + esc(child.email || '') + '" required></label>' +
+          '<label class="field"><span>Fecha de nacimiento</span><input class="input" id="childBirth' + child.id + '" type="date" max="' + todayForDateInput() + '" autocomplete="bday" value="' + esc(child.birthDate || '') + '" required></label></div>';
+      }).join('');
+    },
+    readChildren: function (root) {
+      this.children.forEach(function (child) {
+        var name = $('#childName' + child.id, root), email = $('#childEmail' + child.id, root), birthDate = $('#childBirth' + child.id, root);
+        child.name = name ? name.value : '';
+        child.email = email ? email.value : '';
+        child.birthDate = birthDate ? birthDate.value : '';
+      });
+    },
+    syncForm: function (root) {
+      this.values = {};
+      $$('input', root).forEach(function (input) {
+        if (input.id && input.id.indexOf('child') !== 0) AccountUi.values[input.id] = input.value;
+      });
+    },
+    hero: function (title, copy) {
+      return '<div class="auth-hero"><div class="onb-brand"><span class="onb-logo"><img src="img/logo.webp" alt="SafeGo"></span><span>SAFEGO <small>MUÉVETE CON CONFIANZA</small></span></div>' +
+        '<h1>' + title + '</h1><p>' + copy + '</p></div>';
+    },
+    configNotice: function () {
+      return AuthService.configured ? '' : '<div class="auth-config-note" role="status">' + esc(AuthService.error || 'Firebase aún no está configurado.') + '</div>';
+    },
+    html: function () {
+      var content = '';
+      if (this.screen === 'welcome') {
+        return '<div class="auth-view">' + this.hero('Tu viaje empieza aquí.', 'Accede a tus rutas y mantén a tu familia conectada.') +
+          '<div class="auth-panel"><span class="onb-overline">SAFEGO</span><h2>Bienvenido/a</h2><p class="sub">Inicia sesión o crea una cuenta para continuar.</p>' +
+          '<button class="btn block onb-primary" id="authRegister">Crear cuenta</button><button class="btn btn-ghost block" id="authLogin">Iniciar sesión</button>' +
+          '<p class="onb-local-note">' + icon('shield', 'width="15" height="15"') + ' Tus datos de cuenta se guardan en Firebase.</p></div>' +
+          this.configNotice() + '</div>';
+      }
+      if (this.screen === 'register' && !this.role) {
+        content = '<span class="onb-overline">NUEVA CUENTA</span><h2>¿Cómo usarás SafeGo?</h2><p class="sub">Elige el perfil que corresponda.</p>' +
+          '<button class="choice" data-account-role="parent">' + icon('heart') + '<div><b>Padre, madre o representante</b><div class="sub small">Registra a tus hijos y crea sus invitaciones.</div></div></button>' +
+          '<button class="choice" data-account-role="student">' + icon('school') + '<div><b>Estudiante</b><div class="sub small">Necesitarás el código de tu representante.</div></div></button>' +
+          '<button class="choice" data-account-role="adult">' + icon('users') + '<div><b>Adulto independiente · 18+</b><div class="sub small">Crea tu perfil personal, sin invitación.</div></div></button>' +
+          '<button class="btn btn-ghost block" id="authBackWelcome">Volver</button>';
+        return '<div class="auth-view">' + this.hero('Crea tu cuenta.', 'Un perfil para cada persona, con acceso protegido.') + '<div class="auth-panel">' + content + '</div>' + this.configNotice() + '</div>';
+      }
+      if (this.screen === 'login') {
+        content = '<span class="onb-overline">ACCESO</span><h2>Iniciar sesión</h2><p class="sub">Entra con el correo y la contraseña de tu cuenta.</p>' +
+          '<form id="authForm" novalidate>' + this.formField('Correo electrónico', 'authEmail', 'email', 'nombre@correo.com', 'email') +
+          this.formField('Contraseña', 'authPassword', 'password', 'Tu contraseña', 'current-password') +
+          '<div class="auth-message" id="authMessage" role="status" aria-live="polite"></div>' +
+          '<button class="btn block onb-primary" id="authSubmit" type="submit">Iniciar sesión</button></form>' +
+          '<button class="btn btn-ghost block" id="authForgot">Olvidé mi contraseña</button><button class="btn btn-ghost block" id="authToRegister">Crear cuenta</button>';
+      } else if (this.screen === 'reset') {
+        content = '<span class="onb-overline">RECUPERACIÓN</span><h2>Restablecer contraseña</h2><p class="sub">Te enviaremos un enlace al correo de tu cuenta.</p>' +
+          '<form id="authForm" novalidate>' + this.formField('Correo electrónico', 'authEmail', 'email', 'nombre@correo.com', 'email') +
+          '<div class="auth-message" id="authMessage" role="status" aria-live="polite"></div><button class="btn block" id="authSubmit" type="submit">Enviar enlace</button></form>';
+      } else if (this.screen === 'register') {
+        var title = this.role === 'parent' ? 'Cuenta familiar' : this.role === 'student' ? 'Cuenta de estudiante' : 'Cuenta adulta';
+        content = '<span class="onb-overline">REGISTRO</span><h2>' + title + '</h2><form id="authForm" novalidate>';
+        if (this.role !== 'student') content += this.formField('Nombre completo', 'authName', 'text', 'Ej.: Ana Pérez', 'name');
+        content += this.formField('Correo electrónico', 'authEmail', 'email', 'nombre@correo.com', 'email');
+        content += this.formField('Contraseña', 'authPassword', 'password', '12+ caracteres, mayúscula, número y símbolo', 'new-password');
+        content += '<p class="sub small">Usa 12 caracteres o más, con mayúscula, minúscula, número y símbolo.</p>';
+        content += this.formField('Confirmar contraseña', 'authPasswordConfirm', 'password', 'Repite la contraseña', 'new-password');
+        if (this.role === 'student') {
+          content += this.formField('Código de invitación', 'authInviteCode', 'text', 'SG-0123456789ABCDEF01234567', 'off');
+          content += '<p class="sub small">Usa el correo que registró tu representante y pídele el código de un solo uso (vence en 7 días).</p>';
+        } else {
+          content += '<label class="field"><span>Tu fecha de nacimiento</span><input class="input" id="authBirthDate" type="date" max="' + todayForDateInput() + '" autocomplete="bday" value="' + esc(this.values.authBirthDate || '') + '" required></label>';
+        }
+        if (this.role === 'parent') {
+          content += '<h3 class="auth-section-title">Hijos menores de 18</h3><p class="sub small">Cada hijo tendrá un código privado y de un solo uso.</p>' + this.childFields() +
+            '<button class="btn btn-ghost block" type="button" id="authAddChild">' + icon('plus') + 'Agregar otro hijo/a</button>';
+        }
+        content += '<div class="auth-message" id="authMessage" role="status" aria-live="polite"></div>' +
+          '<button class="btn block onb-primary" id="authSubmit" type="submit">Crear cuenta</button></form>';
+      }
+      return '<div class="auth-view">' + this.hero('Muévete con confianza.', 'Completa tus datos para proteger tu cuenta.') + '<div class="auth-panel">' + content +
+        '<button class="btn btn-ghost block" id="authBack">Volver</button></div>' + this.configNotice() + '</div>';
+    },
+    bind: function (root) {
+      var self = this;
+      var reg = $('#authRegister', root), login = $('#authLogin', root), backWelcome = $('#authBackWelcome', root);
+      if (reg) reg.onclick = function () { self.screen = 'register'; self.role = ''; self.children = []; self.values = {}; self.nextChildId = 2; render(); };
+      if (login) login.onclick = function () { self.screen = 'login'; self.values = {}; render(); };
+      if (backWelcome) backWelcome.onclick = function () { self.back(); render(); };
+      $$('[data-account-role]', root).forEach(function (button) {
+        button.onclick = function () {
+          self.role = button.getAttribute('data-account-role');
+          self.children = [{ id: 1 }];
+          self.values = {};
+          self.nextChildId = 2;
+          render();
+        };
+      });
+      var back = $('#authBack', root);
+      if (back) back.onclick = function () { self.back(); render(); };
+      var toRegister = $('#authToRegister', root);
+      if (toRegister) toRegister.onclick = function () { self.screen = 'register'; self.role = ''; self.values = {}; self.children = []; render(); };
+      var forgot = $('#authForgot', root);
+      if (forgot) forgot.onclick = function () { self.screen = 'reset'; self.values = {}; render(); };
+      var addChild = $('#authAddChild', root);
+      if (addChild) addChild.onclick = function () {
+        self.syncForm(root);
+        self.readChildren(root);
+        self.children.push({ id: self.nextChildId++ });
+        render();
+      };
+      $$('[data-remove-child]', root).forEach(function (button) {
+        button.onclick = function () {
+          self.syncForm(root);
+          self.readChildren(root);
+          var id = +button.getAttribute('data-remove-child');
+          self.children = self.children.filter(function (child) { return child.id !== id; });
+          render();
+        };
+      });
+      var form = $('#authForm', root);
+      if (form) form.onsubmit = function (event) { event.preventDefault(); self.submit(root); };
+    },
+    showMessage: function (root, message, isError) {
+      var target = $('#authMessage', root);
+      if (target) { target.textContent = message; target.classList.toggle('error', !!isError); }
+    },
+    setBusy: function (root, busy) {
+      var button = $('#authSubmit', root);
+      if (button) { button.disabled = busy; button.textContent = busy ? 'Un momento…' : (this.screen === 'login' ? 'Iniciar sesión' : this.screen === 'reset' ? 'Enviar enlace' : 'Crear cuenta'); }
+    },
+    submit: function (root) {
+      var self = this;
+      var email = ($('#authEmail', root).value || '').trim().toLowerCase();
+      if (this.screen === 'reset') {
+        if (!email) { this.showMessage(root, 'Escribe el correo de tu cuenta.', true); return; }
+        this.setBusy(root, true);
+        AuthService.resetPassword(email).then(function () {
+          self.setBusy(root, false);
+          self.showMessage(root, 'Revisa tu correo para restablecer la contraseña.', false);
+        }).catch(function (error) { self.setBusy(root, false); self.showMessage(root, self.errorText(error), true); });
+        return;
+      }
+      if (this.screen === 'login') {
+        var loginPassword = $('#authPassword', root).value;
+        if (!email || !loginPassword) { this.showMessage(root, 'Completa el correo y la contraseña.', true); return; }
+        this.setBusy(root, true);
+        AuthService.signIn(email, loginPassword).catch(function (error) {
+          self.setBusy(root, false);
+          self.showMessage(root, self.errorText(error), true);
+        });
+        return;
+      }
+
+      var name = this.role === 'student' ? '' : ($('#authName', root).value || '').trim();
+      var password = $('#authPassword', root).value;
+      var confirmation = $('#authPasswordConfirm', root).value;
+      if (this.role !== 'student' && name.length < 2) { this.showMessage(root, 'Escribe tu nombre completo.', true); return; }
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { this.showMessage(root, 'Escribe un correo válido.', true); return; }
+      if (!this.strongPassword(password)) { this.showMessage(root, 'Usa 12 caracteres o más, con mayúscula, minúscula, número y símbolo.', true); return; }
+      if (password !== confirmation) { this.showMessage(root, 'Las contraseñas no coinciden.', true); return; }
+
+      var functionName, payload = { name: name };
+      if (this.role === 'student') {
+        payload.code = ($('#authInviteCode', root).value || '').trim().toUpperCase();
+        if (!/^SG-[A-F0-9]{24}$/.test(payload.code)) { this.showMessage(root, 'Escribe el código de invitación que generó tu representante.', true); return; }
+        functionName = 'redeemStudentInvitation';
+      } else {
+        payload.birthDate = $('#authBirthDate', root).value;
+        var age = ageFromBirthDate(payload.birthDate);
+        if (age === null) { this.showMessage(root, 'Ingresa una fecha de nacimiento válida.', true); return; }
+        if (this.role === 'adult' && age < 18) { this.showMessage(root, 'El perfil adulto independiente es solo para mayores de 18 años.', true); return; }
+        if (this.role === 'parent') {
+          if (age < 18) { this.showMessage(root, 'La cuenta de padre o representante requiere ser mayor de 18 años.', true); return; }
+          this.readChildren(root);
+          payload.children = this.children.map(function (child) { return { name: (child.name || '').trim(), email: (child.email || '').trim().toLowerCase(), birthDate: child.birthDate }; });
+          if (!payload.children.length || payload.children.some(function (child) {
+            return child.name.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(child.email) || ageFromBirthDate(child.birthDate) === null;
+          })) {
+            this.showMessage(root, 'Completa el nombre, correo personal y fecha de nacimiento de cada hijo/a.', true); return;
+          }
+          if (payload.children.some(function (child) { return child.email === email; }) || new Set(payload.children.map(function (child) { return child.email; })).size !== payload.children.length) {
+            this.showMessage(root, 'Cada hijo debe tener un correo personal distinto al tuyo y al de sus hermanos.', true); return;
+          }
+          if (payload.children.some(function (child) { return ageFromBirthDate(child.birthDate) >= 18; })) {
+            this.showMessage(root, 'Los hijos de 18 años o más deben registrarse como adultos independientes.', true); return;
+          }
+          functionName = 'registerParent';
+        } else functionName = 'registerAdult';
+      }
+
+      this.setBusy(root, true);
+      AuthService.register(functionName, payload, email, password).then(function (result) {
+        self.setBusy(root, false);
+        self.error = '';
+        self.values = {};
+        self.children = [];
+        self.role = '';
+        if (result && result.invites) self.invites = result.invites;
+        if (result && result.role === 'parent') {
+          currentTab = 'more';
+          stack = ['account'];
+          if ($('#tutorial')) Tutorial.close();
+          render();
+        }
+      }).catch(function (error) {
+        self.setBusy(root, false);
+        self.showMessage(root, self.errorText(error), true);
+      });
+    },
+    accountHtml: function () {
+      var profile = AuthService.profile || {};
+      var role = profile.role === 'parent' ? 'Padre, madre o representante' : profile.role === 'adult' ? 'Adulto independiente' : 'Estudiante';
+      var html = '<div class="row between"><div><span class="onb-overline">MI CUENTA</span><h1>' + esc(profile.name || 'SafeGo') + '</h1><p class="sub">' + esc(AuthService.user && AuthService.user.email || '') + '</p></div>' +
+        '<button class="icon-btn" id="accountSignOut" aria-label="Cerrar sesión" title="Cerrar sesión">' + icon('back') + '</button></div>' +
+        '<div class="card flat"><div class="row"><div class="ic">' + icon(profile.role === 'parent' ? 'heart' : profile.role === 'adult' ? 'users' : 'school') + '</div><div><b>' + role + '</b><div class="sub small">Tu estado de cuenta SafeGo</div></div></div></div>';
+      if (profile.role === 'parent') html += '<h2>Perfiles de tus hijos</h2><p class="sub">Los códigos caducan en 7 días y se pueden usar una sola vez.</p><div id="accountChildren"><p class="sub">Cargando perfiles…</p></div>';
+      html += '<button class="btn btn-ghost block" id="accountSignOutText">Cerrar sesión</button>';
+      return html;
+    },
+    paintChildren: function (root) {
+      var target = $('#accountChildren', root);
+      if (!target) return;
+      if (!this.children.length) { target.innerHTML = '<div class="empty">No hay perfiles familiares.</div>'; return; }
+      target.innerHTML = this.children.map(function (child) {
+        var invite = AccountUi.invites.find(function (item) { return item.childId === child.id; });
+        return '<div class="auth-child-account"><div class="row between"><div><b>' + esc(child.name) + '</b><div class="sub small">' + esc(child.email || '') + ' · ' + (child.status === 'linked' ? 'Cuenta vinculada' : 'Pendiente de registro') + '</div></div>' +
+          (child.status === 'pending' ? '<button class="btn sm" data-make-invite="' + esc(child.id) + '">' + icon('key') + (invite ? 'Nuevo código' : 'Generar código') + '</button>' : '') + '</div>' +
+          (invite ? '<div class="auth-code">' + esc(invite.code) + '</div><button class="btn btn-ghost sm" data-copy-invite="' + esc(child.id) + '" title="Copiar código">Copiar código</button>' : '') + '</div>';
+      }).join('');
+      $$('[data-make-invite]', target).forEach(function (button) {
+        button.onclick = function () {
+          var childId = button.getAttribute('data-make-invite');
+          button.disabled = true;
+          AuthService.call('createChildInvite', { childId: childId }).then(function (invite) {
+            AccountUi.invites = AccountUi.invites.filter(function (item) { return item.childId !== childId; });
+            AccountUi.invites.push(invite);
+            AccountUi.paintChildren(root);
+          }).catch(function (error) { button.disabled = false; toast(AccountUi.errorText(error), 4000); });
+        };
+      });
+      $$('[data-copy-invite]', target).forEach(function (button) {
+        button.onclick = function () {
+          var invite = AccountUi.invites.find(function (item) { return item.childId === button.getAttribute('data-copy-invite'); });
+          if (invite) Bridge.copy(invite.code);
+        };
+      });
+    }
+  };
+
+  VIEWS.auth = {
+    title: function () { return AccountUi.screen === 'welcome' ? 'SafeGo' : AccountUi.screen === 'login' ? 'Iniciar sesión' : 'Crear cuenta'; },
+    html: function () { return AccountUi.html(); },
+    bind: function (root) { AccountUi.bind(root); }
+  };
+  VIEWS.account = {
+    sub: true,
+    title: function () { return 'Mi cuenta'; },
+    html: function () { return AccountUi.accountHtml(); },
+    bind: function (root) {
+      var signOut = function () { AuthService.signOut().catch(function (error) { toast(AccountUi.errorText(error)); }); };
+      $('#accountSignOut', root).onclick = signOut;
+      $('#accountSignOutText', root).onclick = signOut;
+      if (AuthService.profile && AuthService.profile.role === 'parent') {
+        AuthService.listChildren().then(function (children) { AccountUi.children = children; AccountUi.paintChildren(root); })
+          .catch(function (error) { var target = $('#accountChildren', root); if (target) target.textContent = AccountUi.errorText(error); });
+      }
+    }
+  };  /* ---------------- Bienvenida ---------------- */
   var onbStep = 0;
-  var onbDraft = { role: 'estudiante', name: '', studentName: '', cName: '', cPhone: '', cRel: '' };
+  var onbDraft = { role: 'estudiante', name: '', studentName: '', birthDate: '', isMinor: false, invited: false, cName: '', cPhone: '', cRel: '' };
+  function todayForDateInput() {
+    var today = new Date();
+    return today.getFullYear() + '-' + pad(today.getMonth() + 1) + '-' + pad(today.getDate());
+  }
+  function ageFromBirthDate(value) {
+    var parts = String(value || '').split('-');
+    if (parts.length !== 3) return null;
+    var year = +parts[0], month = +parts[1], day = +parts[2];
+    var birth = new Date(year, month - 1, day);
+    var today = new Date();
+    if (birth.getFullYear() !== year || birth.getMonth() !== month - 1 || birth.getDate() !== day || birth > today) return null;
+    var age = today.getFullYear() - year;
+    if (today.getMonth() < month - 1 || (today.getMonth() === month - 1 && today.getDate() < day)) age--;
+    return age;
+  }
   VIEWS.onboarding = {
     title: function () { return 'Bienvenida'; },
     html: function () {
       var d = onbDraft;
       if (onbStep === 0) {
-        return '<div class="onb"><div class="art"><div class="onb-logo"><img src="img/logo.webp" alt="SafeGo"></div>' +
-          '<h1 style="margin-top:18px">Llega con más tranquilidad.</h1><p style="opacity:.92">Rutas de Bus, Trolebús, Ecovía y Metro de Quito en una sola pantalla, y tu familia te sigue en vivo hasta que llegas.</p></div>' +
-          '<div class="card flat"><div class="row"><div class="ic" style="color:var(--primary)">' + icon('route', 'width="26" height="26"') + '</div><div><b>Rutas con transbordos</b><div class="sub small">Te avisamos antes de bajar y al cambiar de transporte.</div></div></div></div>' +
-          '<div class="card flat"><div class="row"><div class="ic" style="color:var(--primary)">' + icon('bell', 'width="26" height="26"') + '</div><div><b>Aviso automático de llegada</b><div class="sub small">Tu familia sabe que llegaste sin tener que llamar.</div></div></div></div>' +
-          '<div class="card flat"><div class="row"><div class="ic" style="color:var(--primary)">' + icon('shield', 'width="26" height="26"') + '</div><div><b>Botón SOS discreto</b><div class="sub small">Comparte tu ubicación sin sacar el celular por mucho tiempo.</div></div></div></div>' +
-          '<button class="btn block" id="next">Empezar</button>' +
-          '<button class="btn btn-ghost block" id="import">Tengo un código de configuración</button></div>';
+        return '<div class="onb onb-welcome"><div class="onb-hero">' +
+          '<div class="onb-brand"><span class="onb-logo"><img src="img/logo.webp" alt="SafeGo"></span><span>SAFEGO <small>MUÉVETE CON CONFIANZA</small></span></div>' +
+          '<span class="onb-pill">' + icon('shield', 'width="15" height="15"') + ' Tu seguridad, primero</span>' +
+          '<h1>Tu camino,<br><em>más tranquilo.</em></h1>' +
+          '<p>Planifica tu viaje por Quito y mantén a tu familia al tanto, paso a paso.</p>' +
+          '<div class="onb-benefits"><span>' + icon('route') + 'Rutas claras</span><span>' + icon('users') + 'Acompañamiento familiar</span></div>' +
+          '</div><div class="onb-entry-card"><span class="onb-overline">EMPECEMOS</span><h2>Prepara tu perfil</h2>' +
+          '<p class="sub">Unos pasos rápidos para adaptar SafeGo a tus viajes.</p>' +
+          '<button class="btn block onb-primary" id="next">Continuar <span aria-hidden="true">→</span></button>' +
+          '<p class="onb-local-note">' + icon('shield', 'width="15" height="15"') + ' Tus viajes se guardan en este teléfono; tu cuenta y las invitaciones, en Firebase.</p>' +
+          '</div><p class="onb-footnote">Rutas de Bus, Trolebús, Ecovía y Metro de Quito.</p></div>';
       }
       if (onbStep === 1) {
         return '<div class="onb"><h1>¿Quién usará la app?</h1><p class="sub">Puedes cambiarlo luego en Ajustes.</p>' +
@@ -1075,13 +1535,23 @@
       if (onbStep === 2) {
         var fam = d.role === 'familia';
         return '<div class="onb"><h1>' + (fam ? 'Cuéntanos de tu familia' : '¿Cómo te llamas?') + '</h1>' +
-          '<label class="field"><span>' + (fam ? 'Tu nombre' : 'Tu nombre') + '</span><input class="input" id="fName" maxlength="40" value="' + esc(d.name) + '" placeholder="Ej.: Ana"></label>' +
+          '<label class="field"><span>Tu nombre</span><input class="input" id="fName" maxlength="40" value="' + esc(d.name) + '" placeholder="Ej.: Ana" autocomplete="name"></label>' +
           (fam ? '<label class="field"><span>Nombre del estudiante</span><input class="input" id="fStudent" maxlength="40" value="' + esc(d.studentName) + '" placeholder="Ej.: Mateo"></label>' : '') +
+          '<label class="field"><span>Fecha de nacimiento</span><input class="input" id="fBirthDate" type="date" max="' + todayForDateInput() + '" value="' + esc(d.birthDate) + '" autocomplete="bday"><small class="sub small">Solo verificamos si necesitas una invitación familiar. No guardamos tu fecha.</small></label>' +
           '<p class="sub small">Solo se usa en los mensajes de aviso. Se guarda únicamente en este teléfono.</p>' +
           '<button class="btn block" id="next">Continuar</button></div>';
       }
       if (onbStep === 3) {
         var fam2 = d.role === 'familia';
+        if (!fam2 && d.isMinor) {
+          return '<div class="onb"><span class="onb-overline">CONFIGURACIÓN FAMILIAR</span><h1>Necesitas una invitación</h1>' +
+            '<p class="sub">Para continuar, importa el código SafeGo que generó tu madre, padre o representante desde su perfil familiar.</p>' +
+            '<div class="card invite-card"><div class="row"><div class="ic">' + icon('shield') + '</div><div><b>Tu familia configura el acceso</b><div class="sub small">Pídele que abra Familia › Crear código para el estudiante y te lo comparta.</div></div></div></div>' +
+            (d.invited ? '<div class="card ok invite-status">' + icon('check') + '<b>Invitación familiar importada</b></div>' : '') +
+            '<button class="btn block" id="importInvitation">' + icon('key') + (d.invited ? 'Importar otro código' : 'Importar invitación') + '</button>' +
+            '<button class="btn btn-light block" id="next"' + (d.invited ? '' : ' disabled') + '>Continuar</button>' +
+            '<p class="sub small">La fecha de nacimiento no se guarda en el teléfono.</p></div>';
+        }
         return '<div class="onb"><h1>' + (fam2 ? '¿A quién avisa ' + esc(firstName(d.studentName) || 'el estudiante') + '?' : '¿A quién avisamos cuando llegues?') + '</h1>' +
           '<p class="sub">' + (fam2 ? 'Pon tu número. Lo incluiremos en el código para configurar su teléfono.' : 'Agrega a tu mamá, papá o representante. Puedes añadir más después.') + '</p>' +
           '<label class="field"><span>Nombre</span><input class="input" id="cName" maxlength="40" value="' + esc(d.cName || (fam2 ? d.name : '')) + '" placeholder="Ej.: Mamá"></label>' +
@@ -1102,7 +1572,6 @@
       $$('[data-role]', root).forEach(function (b) { b.onclick = function () { d.role = b.getAttribute('data-role'); render(); }; });
       if (onbStep === 0) {
         next.onclick = function () { onbStep = 1; render(); };
-        $('#import', root).onclick = function () { openSheet(importSheet(true)); };
       } else if (onbStep === 1) {
         next.onclick = function () { onbStep = 2; render(); };
       } else if (onbStep === 2) {
@@ -1110,9 +1579,26 @@
           d.name = $('#fName', root).value.trim();
           if ($('#fStudent', root)) d.studentName = $('#fStudent', root).value.trim();
           if (!d.name) { toast('Escribe tu nombre'); return; }
+          d.birthDate = $('#fBirthDate', root).value;
+          var age = ageFromBirthDate(d.birthDate);
+          if (age === null) { toast('Ingresa una fecha de nacimiento válida'); return; }
+          d.isMinor = age < 18;
+          d.invited = false;
+          if (d.isMinor && d.role === 'familia') {
+            toast('Los menores deben elegir el perfil estudiante y usar una invitación familiar');
+            return;
+          }
           onbStep = 3; render();
         };
       } else if (onbStep === 3) {
+        if (d.role !== 'familia' && d.isMinor) {
+          $('#importInvitation', root).onclick = function () { openSheet(importSheet(true)); };
+          next.onclick = function () {
+            if (!d.invited) { toast('Importa la invitación de tu madre, padre o representante'); return; }
+            onbStep = 4; render();
+          };
+          return;
+        }
         next.onclick = function () {
           d.cName = $('#cName', root).value.trim(); d.cPhone = $('#cPhone', root).value.trim(); d.cRel = $('#cRel', root).value.trim();
           if (!d.cName || !validPhone(d.cPhone)) { toast('Revisa el nombre y el número'); return; }
@@ -1123,6 +1609,10 @@
         bindConsent(root, function (given) { d.consent = given; onbStep = 5; render(); });
       } else {
         var finish = function () {
+          if (d.isMinor && (d.role !== 'estudiante' || !d.invited)) {
+            onbStep = d.role === 'estudiante' ? 3 : 2;
+            render(); toast('Hace falta la invitación de un representante'); return;
+          }
           S.role = d.role;
           S.profile.name = d.name;
           S.profile.studentName = d.studentName;
@@ -1162,7 +1652,7 @@
       '<div class="item"><div class="ic">' + icon('bell') + '</div><div class="grow"><b>Avisos en los momentos que importan</b><div class="sub small">Tu familia recibe un SMS cuando subes, cuando haces transbordo, cuando estás por bajar o cerca de tu destino, cuando llegas y si te retrasas (con tu última ubicación).</div></div></div>' +
       '<div class="item"><div class="ic">' + icon('pin') + '</div><div class="grow"><b>Seguimiento en vivo, solo durante tu viaje</b><div class="sub small">Al iniciar cada viaje, tu familia recibe por SMS un enlace para verte en el mapa. Termina cuando llegas o terminas el viaje; fuera de un viaje no se comparte nada. Puedes apagarlo en Familia.</div></div></div>' +
       '<div class="item"><div class="ic">' + icon('alert') + '</div><div class="grow"><b>SOS, solo si tú lo activas</b><div class="sub small">Mantienes presionado el botón y se envía tu ubicación.</div></div></div>' +
-      '<div class="item"><div class="ic">' + icon('shield') + '</div><div class="grow"><b>Cifrado, sin cuentas</b><div class="sub small">La ubicación en vivo viaja cifrada por ntfy.sh (servicio libre) y solo tu familia tiene la clave. Puedes apagarla cuando quieras en Familia o en Más › Ajustes.</div></div></div>' +
+      '<div class="item"><div class="ic">' + icon('shield') + '</div><div class="grow"><b>Cifrado durante el viaje</b><div class="sub small">La ubicación en vivo viaja cifrada por ntfy.sh y solo tu familia tiene la clave. Puedes apagarla cuando quieras en Familia o en Más › Ajustes.</div></div></div>' +
       '</div></div>' +
       '<label class="card flat row" style="cursor:pointer"><div class="grow"><b>Acepto compartir estos avisos con mi familia</b><div class="sub small">Si eres menor de 18 años, tu representante debe estar de acuerdo (Ley Orgánica de Protección de Datos Personales).</div></div>' +
       '<span class="switch"><input type="checkbox" id="consentChk" ' + (checked ? 'checked' : '') + '><span></span></span></label>' +
@@ -2015,6 +2505,7 @@
       h += '<h2>Sincronizar con la familia</h2><div class="card list">' +
         navItem('setup', 'key', S.role === 'familia' ? 'Crear código para el estudiante' : 'Compartir mi configuración', 'Contactos y lugares en un código para pegar en otro teléfono.') +
         '<div class="item" id="importBtn" role="button"><div class="ic">' + icon('key') + '</div><div class="grow"><b>Importar un código</b><div class="sub small">Pega el código que te enviaron.</div></div><div class="chev">' + icon('chev') + '</div></div></div>';
+      h += '<div class="card list">' + navItem('account', 'users', 'Cuenta familiar', 'Perfiles, invitaciones y acceso') + '</div>';
       return h;
     },
     bind: function (root) {
@@ -2069,6 +2560,7 @@
   function makeCode(includeSelf) {
     var data = {
       v: 1,
+      r: S.role,
       s: S.role === 'familia' ? S.profile.studentName : S.profile.name,
       c: S.contacts.map(function (c) { return [c.name, c.phone, c.relation || '']; }),
       p: S.places.map(function (p) { return [p.name, +p.lat.toFixed(5), +p.lon.toFixed(5), p.kind || 'otro']; }),
@@ -2105,6 +2597,11 @@
     if (data.l && Live.validChannel(data.l[0], data.l[1])) { S.live = { topic: data.l[0], key: data.l[1] }; Live.sync(); }
     return { contacts: added, places: addedP, student: data.s };
   }
+  function isFamilyInvitation(data) {
+    if (!data || (data.r && data.r !== 'familia')) return false;
+    // Older family codes do not carry the role marker, but do include their live channel.
+    return !!(data.l && Live.validChannel(data.l[0], data.l[1]));
+  }
   function importSheet(fromOnboarding) {
     return {
       html: '<h3>Importar configuración</h3><p class="sub">Pega el código que empieza con <b>TS1:</b></p>' +
@@ -2114,16 +2611,18 @@
         $('#codeOk', root).onclick = function () {
           try {
             var data = readCode($('#codeIn', root).value);
+            if (fromOnboarding && (onbDraft.role !== 'estudiante' || !onbDraft.isMinor || !isFamilyInvitation(data))) {
+              throw new Error('Pídele a tu madre, padre o representante un código generado desde el perfil Familia.');
+            }
             var r = applyCode(data);
             if (fromOnboarding) {
               S.role = 'estudiante';
-              if (data.s) S.profile.name = String(data.s).slice(0, 40);
-              S.onboarded = !!S.profile.name;
-              if (!S.onboarded) { onbDraft.role = 'estudiante'; onbStep = 2; }
+              onbDraft.invited = true;
+              onbStep = 3;
             }
-            save(true); closeSheet(); render();
-            toast('Listo: ' + r.contacts + ' contacto(s) y ' + r.places + ' lugar(es) importados', 4000);
-            if (fromOnboarding && S.onboarded) setTimeout(function () { openSheet(consentSheet(function () { render(); Tutorial.start(); })); }, 400);
+            if (!fromOnboarding) save(true);
+            closeSheet(); render();
+            toast(fromOnboarding ? 'Invitación familiar importada' : 'Listo: ' + r.contacts + ' contacto(s) y ' + r.places + ' lugar(es) importados', 4000);
           } catch (e) { toast(e.message || 'Código no válido'); }
         };
       }
@@ -2520,6 +3019,7 @@
         '<div class="item" id="replayTut" role="button"><div class="ic">' + icon('info') + '</div><div class="grow"><b>Cómo usar la app</b><div class="sub small">Vuelve a ver el tutorial y los consejos</div></div><div class="chev">' + icon('chev') + '</div></div></div>' +
         '<div class="card list">' +
         navItem('settings', 'gear', 'Ajustes', 'Avisos, tolerancia, modo discreto, tema') +
+        navItem('account', 'users', 'Mi cuenta', 'Perfil, invitaciones y cerrar sesión') +
         navItem('privacy', 'shield', 'Privacidad y datos', 'Avisos sin vigilancia, consentimiento y borrado') +
         navItem('about', 'info', 'Acerca de SafeGo', 'Versión ' + VERSION + ' · créditos y datos') + '</div>';
     },
@@ -2785,7 +3285,7 @@
       return '<div class="card hero"><div class="logo" style="background:#fff;color:var(--primary)">SG</div><h1 style="margin-top:12px">SafeGo</h1><p class="sub">Versión ' + VERSION + ' · Llegó bien. Sin llamadas.</p></div>' +
         '<div class="card"><p>Reúne en una sola pantalla las rutas de Bus, Trolebús, Ecovía y Metro de Quito, y avisa a la familia cuando el estudiante llega a su centro de estudios.</p></div>' +
         '<div class="card"><h3>Equipo</h3><p class="sub">Fernando Caicedo · Esteban Caicedo · Anthony Rosero · Esteban García<br>Pontificia Universidad Católica del Ecuador · Emprendimiento Tecnológico</p></div>' +
-        '<div class="card"><h3>Datos y privacidad</h3><p class="sub">Tus contactos, lugares, historial y ubicación se guardan solo en este teléfono. Los avisos salen por SMS o WhatsApp desde tu teléfono. No hay cuentas ni servidores propios. Detalles en Más › Privacidad y datos.</p>' +
+        '<div class="card"><h3>Datos y privacidad</h3><p class="sub">La cuenta y las invitaciones familiares se administran con Firebase. Tus contactos, lugares e historial de viajes se guardan en este teléfono. Los avisos salen por SMS o WhatsApp desde tu teléfono. Detalles en Más › Privacidad y datos.</p>' +
         '<p class="sub">Las estaciones y los tiempos son aproximados y referenciales; no son datos oficiales ni en tiempo real.</p></div>' +
         '<div class="card"><h3>Créditos de código abierto</h3><p class="sub">Mapas © colaboradores de OpenStreetMap (ODbL). Biblioteca de mapas Leaflet (BSD-2). Búsqueda de direcciones: Nominatim. Rutas a pie: OSRM / FOSSGIS (routing.openstreetmap.de).</p></div>';
     }
@@ -3030,12 +3530,12 @@
         [[7, '7 días'], [30, '30 días'], [90, '90 días'], [0, 'Nunca']].map(function (o) { return '<option value="' + o[0] + '" ' + (o[0] === days ? 'selected' : '') + '>' + o[1] + '</option>'; }).join('') + '</select>';
       return '<div class="card hero"><h3 style="color:#fff">Tú decides qué se comparte</h3><p class="sub">SafeGo avisa a la familia por SMS en los momentos que importan y, al iniciar un viaje, le envía el enlace para seguirlo en vivo. Solo durante el viaje.</p></div>' +
         '<div class="card"><h3>Qué datos usamos</h3><p class="sub">La ubicación del teléfono, solo durante un viaje que el estudiante inicia. Los nombres y teléfonos de los contactos de confianza, los lugares guardados y el historial de viajes.</p></div>' +
-        '<div class="card"><h3>Dónde se guardan</h3><p class="sub">Solo en este teléfono. No hay cuentas ni servidores de SafeGo, y los avisos salen por SMS desde este teléfono. El seguimiento en vivo se comparte durante cada viaje y viaja cifrado (AES-GCM) por ntfy.sh, que lo borra a las pocas horas; solo la familia tiene la clave. Se puede apagar en Familia.</p></div>' +
+        '<div class="card"><h3>Dónde se guardan</h3><p class="sub">La cuenta y las invitaciones familiares se administran con Firebase. Contactos, lugares e historial se guardan en este teléfono; los avisos salen por SMS desde aquí. El seguimiento en vivo se comparte durante cada viaje y viaja cifrado (AES-GCM) por ntfy.sh, que lo borra a las pocas horas; solo la familia tiene la clave. Se puede apagar en Familia.</p></div>' +
         '<div class="card"><h3>Consentimiento</h3><p class="sub">La ubicación de menores de edad es un dato sensible según la Ley Orgánica de Protección de Datos Personales del Ecuador. Los avisos automáticos solo se activan si el estudiante acepta en su propio teléfono y, si es menor de 18 años, con autorización de su representante. Se puede retirar en cualquier momento en Ajustes.</p>' +
         '<p class="sub small">Estado: ' + (consentOk() && S.consent ? 'aceptado el ' + fmtDate(S.consent.at) : (S.role === 'familia' ? 'modo familia' : 'no aceptado; tú envías cada mensaje')) + '</p></div>' +
         '<div class="card list"><div class="item"><div class="grow"><b>Borrar historial automáticamente</b><div class="sub small">Los viajes más antiguos se eliminan solos</div></div>' + sel + '</div></div>' +
         '<button class="btn btn-light block" id="pvPolicy">' + icon('book') + 'Ver la política de privacidad completa</button>' +
-        '<button class="btn btn-ghost block" id="pvReset" style="margin-top:8px;color:var(--primary)">' + icon('trash') + 'Borrar todos mis datos</button>';
+        '<button class="btn btn-ghost block" id="pvReset" style="margin-top:8px;color:var(--primary)">' + icon('trash') + 'Borrar datos de este teléfono</button>';
     },
     bind: function (root) {
       $('#pvDays', root).onchange = function (e) {
@@ -3047,11 +3547,21 @@
       $('#pvPolicy', root).onclick = function () { Bridge.openUrl(PRIVACY_URL); };
       $('#pvReset', root).onclick = function () {
         openSheet({
-          html: '<h3>¿Borrar todo?</h3><p class="sub">Se eliminarán contactos, lugares, historial y ajustes de este teléfono.</p><button class="btn block" id="y">Borrar todo</button><button class="btn btn-ghost block" data-close style="margin-top:8px">Cancelar</button>',
+          html: '<h3>¿Borrar datos locales?</h3><p class="sub">Se eliminarán contactos, lugares, historial y ajustes de este teléfono. Tu cuenta Firebase no se elimina.</p><button class="btn block" id="y">Borrar datos locales</button><button class="btn btn-ghost block" data-close style="margin-top:8px">Cancelar</button>',
           bind: function (r) {
             $('#y', r).onclick = function () {
               if (S.trip) Trip.cancel();
-              S = defaultState(); onbStep = 0; save(true); closeSheet(); stack = []; currentTab = 'home'; render();
+              var profile = AuthService.profile || {};
+              S = defaultState();
+              S.role = profile.role === 'parent' ? 'familia' : 'estudiante';
+              S.profile.name = profile.name || '';
+              S.profile.accountRole = profile.role || '';
+              S.onboarded = !!AuthService.user;
+              onbDraft.role = S.role;
+              save(true); closeSheet(); stack = []; currentTab = 'home'; render();
+              if (S.role !== 'familia') {
+                setTimeout(function () { openSheet(consentSheet(function () { render(); Tutorial.start(); })); }, 300);
+              } else Tutorial.start();
             };
           }
         });
@@ -3065,25 +3575,60 @@
   }
 
   function init() {
-    S = loadState();
-    // Ajustes de compatibilidad para estados antiguos
-    if (!S.settings.channel) S.settings.channel = DEFAULT_SETTINGS.channel;
-    if (S.trip && (!S.trip.itinerary || !S.trip.dest)) S.trip = null;
-    onbDraft.role = S.role;
-    render();
-    if (S.onboarded && !(S.tutorial && S.tutorial.v >= TUTORIAL_VERSION)) Tutorial.start();
-    else if (S.onboarded && S.role !== 'familia' && S.consent && S.consent.v !== CONSENT_VERSION) {
-      // Cambió lo que se comparte (ubicación en vivo): se vuelve a preguntar
-      setTimeout(function () { openSheet(consentSheet()); }, 600);
-    }
-    Live.sync();
-    Trip.restore();
-    if (S.trip && S.trip.status === 'running') render();
-    // Refresca el panel del viaje cada 30 s (hora, retraso)
-    setInterval(function () {
-      if (S.trip && currentTab === 'trip' && !stack.length) updateTripPanel();
-    }, 30000);
-    document.addEventListener('visibilitychange', function () { if (!document.hidden) onResume(); });
+    S = defaultState();
+    AuthService.init(function (user, profile) {
+      if (!user) {
+        if (ACTIVE_STATE_UID && S.trip) Trip.cancel();
+        ACTIVE_STATE_UID = null;
+        S = defaultState();
+        AccountUi.screen = 'welcome';
+        AccountUi.role = '';
+        AccountUi.invites = [];
+        AccountUi.values = {};
+        AccountUi.children = [];
+        Live.sync();
+        render();
+        return;
+      }
+      ACTIVE_STATE_UID = user.uid;
+      S = loadState(user.uid);
+      if (!S.settings.channel) S.settings.channel = DEFAULT_SETTINGS.channel;
+      if (S.trip && (!S.trip.itinerary || !S.trip.dest)) S.trip = null;
+      S.role = profile.role === 'parent' ? 'familia' : 'estudiante';
+      S.profile.name = profile.name || '';
+      S.profile.accountRole = profile.role;
+      S.onboarded = true;
+      onbDraft.role = S.role;
+      if (profile.role === 'parent') {
+        var activeUid = user.uid;
+        AuthService.listChildren().then(function (children) {
+          if (AuthService.user && AuthService.user.uid === activeUid && children.length && !S.profile.studentName) {
+            S.profile.studentName = children[0].name;
+            save(true);
+          }
+        }).catch(function () {});
+      }
+      save(true);
+      render();
+      if (S.role !== 'familia' && !S.consent) {
+        setTimeout(function () {
+          openSheet(consentSheet(function () { render(); Tutorial.start(); }));
+        }, 400);
+      } else if (!(S.tutorial && S.tutorial.v >= TUTORIAL_VERSION)) Tutorial.start();
+      else if (S.role !== 'familia' && S.consent && S.consent.v !== CONSENT_VERSION) {
+        setTimeout(function () { openSheet(consentSheet()); }, 600);
+      }
+      Live.sync();
+      Trip.restore();
+      if (S.trip && S.trip.status === 'running') render();
+      if (!window.safeGoResumeBound) {
+        window.safeGoResumeBound = true;
+        setInterval(function () {
+          if (S.trip && currentTab === 'trip' && !stack.length) updateTripPanel();
+        }, 30000);
+        document.addEventListener('visibilitychange', function () { if (!document.hidden) onResume(); });
+      }
+    });
   }
 
   window.addEventListener('error', function (e) { console.error('Error global', e.message); });

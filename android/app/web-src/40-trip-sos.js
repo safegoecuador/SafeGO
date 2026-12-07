@@ -219,6 +219,10 @@
       var raw = call('tripStatus');
       var st = null;
       try { st = raw ? JSON.parse(raw) : null; } catch (e) { st = null; }
+      if (st && st.running && (!S.trip || S.trip.status !== 'running')) {
+        call('tripAction', 'cancel');
+        return;
+      }
       if (st && st.events && st.events.length) {
         // Eventos ocurridos mientras la interfaz estaba cerrada
         st.events.forEach(function (ev) { Trip.onNativeEvent(ev); });

@@ -9,6 +9,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.AssetManager;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -48,7 +49,10 @@ import java.util.List;
 import java.util.Map;
 
 public class MainActivity extends Activity {
+
     private static final int REQ_PERMS = 41;
+    private static final String APP_ASSET_HOST = "appassets.androidplatform.net";
+    private static final String APP_ASSET_PREFIX = "/assets/www/";
     private static final String[] ALLOWED_HOSTS = {"nominatim.openstreetmap.org", "routing.openstreetmap.de", "estebangarciaojeda-ui.github.io", "juanfercaicedo.github.io"};
     private static WeakReference<MainActivity> current = new WeakReference<>(null);
 
@@ -60,7 +64,6 @@ public class MainActivity extends Activity {
     private ConnectivityManager.NetworkCallback netCb;
 
     /* ------------------------------------------------------------------ */
-
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -74,7 +77,7 @@ public class MainActivity extends Activity {
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
-        // La interfaz se carga desde file:///android_asset, que funciona sin acceso general a archivos.
+        // Los assets usan un origen HTTPS local para permitir Auth web sin habilitar acceso a archivos.
         s.setAllowFileAccess(false);
         s.setAllowFileAccessFromFileURLs(false);
         s.setAllowUniversalAccessFromFileURLs(false);
@@ -97,6 +100,10 @@ public class MainActivity extends Activity {
         web.setWebViewClient(new WebViewClient() {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
+                Uri requestUri = req.getUrl();
+                if (APP_ASSET_HOST.equals(requestUri.getHost())) {
+                    return serveAppAsset(requestUri.getPath());
+                }
                 String url = req.getUrl().toString();
                 if (TileCache.isTile(url)) {
                     byte[] data = TileCache.get(MainActivity.this, url);
@@ -117,7 +124,9 @@ public class MainActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 Uri u = req.getUrl();
                 String scheme = u.getScheme();
-                if ("file".equals(scheme)) return false;
+                if ("file".equals(scheme) || ("https".equals(scheme) && APP_ASSET_HOST.equals(u.getHost()))) {
+                    return false;
+                }
                 // Los enlaces externos (OSM, WhatsApp, tel:) se abren fuera de la app
                 openExternal(u);
                 return true;
@@ -157,24 +166,58 @@ public class MainActivity extends Activity {
             // Atrás predictivo (obligatorio al apuntar a Android 16): onBackPressed ya no se llama
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                     new android.window.OnBackInvokedCallback() {
-                        @Override
-                        public void onBackInvoked() { handleBack(); }
-                    });
+                @Override
+                public void onBackInvoked() {
+                    handleBack();
+                }
+            });
         }
-        web.loadUrl("file:///android_asset/www/index.html");
+        web.loadUrl("https://" + APP_ASSET_HOST + "/assets/www/index.html");
         registerNetworkCallback();
+    }
+
+    private WebResourceResponse serveAppAsset(String path) {
+        if (path == null || !path.startsWith(APP_ASSET_PREFIX) || path.contains("..") || path.indexOf('\\') >= 0) {
+            return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", new HashMap<String, String>(), new ByteArrayInputStream(new byte[0]));
+        }
+        String assetPath = "www/" + path.substring(APP_ASSET_PREFIX.length());
+        try {
+            AssetManager assets = getAssets();
+            InputStream stream = assets.open(assetPath);
+            String mimeType = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(
+                    android.webkit.MimeTypeMap.getFileExtensionFromUrl(assetPath));
+            if (mimeType == null) {
+                mimeType = "application/octet-stream";
+            }
+            if (assetPath.endsWith(".js")) {
+                mimeType = "application/javascript";
+            }
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Cache-Control", "no-cache");
+            headers.put("Access-Control-Allow-Origin", "*");
+            String encoding = mimeType.startsWith("text/") || mimeType.contains("javascript") || mimeType.contains("json") ? "UTF-8" : null;
+            return new WebResourceResponse(mimeType, encoding, 200, "OK", headers, stream);
+        } catch (java.io.IOException e) {
+            return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", new HashMap<String, String>(), new ByteArrayInputStream(new byte[0]));
+        }
     }
 
     private void registerNetworkCallback() {
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm == null) return;
+            if (cm == null) {
+                return;
+            }
             netCb = new ConnectivityManager.NetworkCallback() {
                 @Override
-                public void onAvailable(Network network) { emit("online", "{\"online\":true}"); }
+                public void onAvailable(Network network) {
+                    emit("online", "{\"online\":true}");
+                }
 
                 @Override
-                public void onLost(Network network) { emit("online", "{\"online\":false}"); }
+                public void onLost(Network network) {
+                    emit("online", "{\"online\":false}");
+                }
             };
             cm.registerDefaultNetworkCallback(netCb);
         } catch (Exception e) {
@@ -197,7 +240,9 @@ public class MainActivity extends Activity {
         super.onResume();
         current = new WeakReference<>(this);
         visible = true;
-        if (resumed) emit("resume", "{}");
+        if (resumed) {
+            emit("resume", "{}");
+        }
         resumed = true;
     }
 
@@ -211,10 +256,14 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm != null && netCb != null) cm.unregisterNetworkCallback(netCb);
+            if (cm != null && netCb != null) {
+                cm.unregisterNetworkCallback(netCb);
+            }
         } catch (Exception ignored) {
         }
-        if (current.get() == this) current = new WeakReference<>(null);
+        if (current.get() == this) {
+            current = new WeakReference<>(null);
+        }
         if (web != null) {
             web.removeJavascriptInterface("TSNative");
             web.destroy();
@@ -223,7 +272,9 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    public void onBackPressed() { handleBack(); }
+    public void onBackPressed() {
+        handleBack();
+    }
 
     private void handleBack() {
         if (web == null) {
@@ -233,19 +284,24 @@ public class MainActivity extends Activity {
         web.evaluateJavascript("(window.TS && TS.onBack) ? TS.onBack() : false", new android.webkit.ValueCallback<String>() {
             @Override
             public void onReceiveValue(String value) {
-                if (!"true".equals(value)) moveTaskToBack(true);
+                if (!"true".equals(value)) {
+                    moveTaskToBack(true);
+                }
             }
         });
     }
 
     /* ------------------------------------------------------------------ */
-
-    /** Envía un evento a la interfaz. */
+    /**
+     * Envía un evento a la interfaz.
+     */
     void emit(final String type, final String json) {
         ui.post(new Runnable() {
             @Override
             public void run() {
-                if (web == null) return;
+                if (web == null) {
+                    return;
+                }
                 String js = "window.TS && TS.onNative(" + JSONObject.quote(type) + "," + JSONObject.quote(json) + ")";
                 web.evaluateJavascript(js, null);
             }
@@ -253,8 +309,8 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Llamado desde el servicio. Si la interfaz está visible entrega el evento en vivo;
-     * si no, lo guarda (cuando importa) para entregarlo al volver.
+     * Llamado desde el servicio. Si la interfaz está visible entrega el evento
+     * en vivo; si no, lo guarda (cuando importa) para entregarlo al volver.
      */
     static void emitTrip(Context c, JSONObject ev, boolean important) {
         MainActivity a = current.get();
@@ -278,8 +334,12 @@ public class MainActivity extends Activity {
             JSONObject o = new JSONObject();
             o.put("id", id);
             o.put("ok", ok);
-            if (data != null) o.put("data", data);
-            if (error != null) o.put("error", error);
+            if (data != null) {
+                o.put("data", data);
+            }
+            if (error != null) {
+                o.put("error", error);
+            }
             emit("cb", o.toString());
         } catch (Exception e) {
             Log.w(Util.TAG, "callback", e);
@@ -289,7 +349,9 @@ public class MainActivity extends Activity {
     private void toast(final String msg) {
         ui.post(new Runnable() {
             @Override
-            public void run() { Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show(); }
+            public void run() {
+                Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+            }
         });
     }
 
@@ -318,7 +380,6 @@ public class MainActivity extends Activity {
     }
 
     /* ---------------- Ubicación puntual ---------------- */
-
     @SuppressLint("MissingPermission")
     private void locateOnce(final String cbId) {
         if (!Util.hasLocation(this)) {
@@ -331,8 +392,14 @@ public class MainActivity extends Activity {
             return;
         }
         boolean gps = false, net = false;
-        try { gps = lm.isProviderEnabled(LocationManager.GPS_PROVIDER); } catch (Exception ignored) { }
-        try { net = lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER); } catch (Exception ignored) { }
+        try {
+            gps = lm.isProviderEnabled(LocationManager.GPS_PROVIDER);
+        } catch (Exception ignored) {
+        }
+        try {
+            net = lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER);
+        } catch (Exception ignored) {
+        }
         if (!gps && !net) {
             callback(cbId, false, null, "gps-apagado");
             toast(getString(R.string.err_gps_off));
@@ -343,7 +410,9 @@ public class MainActivity extends Activity {
             for (String p : lm.getProviders(true)) {
                 Location l = lm.getLastKnownLocation(p);
                 if (l != null && System.currentTimeMillis() - l.getTime() < 60000
-                        && (best[0] == null || l.getAccuracy() < best[0].getAccuracy())) best[0] = l;
+                        && (best[0] == null || l.getAccuracy() < best[0].getAccuracy())) {
+                    best[0] = l;
+                }
             }
         } catch (Exception ignored) {
         }
@@ -356,17 +425,27 @@ public class MainActivity extends Activity {
         final Runnable finish = new Runnable() {
             @Override
             public void run() {
-                if (done[0]) return;
+                if (done[0]) {
+                    return;
+                }
                 done[0] = true;
-                try { lm.removeUpdates(holder[0]); } catch (Exception ignored) { }
-                if (best[0] != null) callback(cbId, true, locJson(best[0]), null);
-                else callback(cbId, false, null, "sin-senal");
+                try {
+                    lm.removeUpdates(holder[0]);
+                } catch (Exception ignored) {
+                }
+                if (best[0] != null) {
+                    callback(cbId, true, locJson(best[0]), null);
+                } else {
+                    callback(cbId, false, null, "sin-senal");
+                }
             }
         };
         holder[0] = new LocationListener() {
             @Override
             public void onLocationChanged(Location l) {
-                if (best[0] == null || l.getAccuracy() < best[0].getAccuracy()) best[0] = l;
+                if (best[0] == null || l.getAccuracy() < best[0].getAccuracy()) {
+                    best[0] = l;
+                }
                 if (l.getAccuracy() <= 40) {
                     ui.removeCallbacks(finish);
                     finish.run();
@@ -374,21 +453,28 @@ public class MainActivity extends Activity {
             }
 
             @Override
-            public void onStatusChanged(String provider, int status, Bundle extras) { }
+            public void onStatusChanged(String provider, int status, Bundle extras) {
+            }
 
             @Override
-            public void onProviderEnabled(String provider) { }
+            public void onProviderEnabled(String provider) {
+            }
 
             @Override
-            public void onProviderDisabled(String provider) { }
+            public void onProviderDisabled(String provider) {
+            }
         };
         try {
-            if (gps) lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, holder[0], Looper.getMainLooper());
+            if (gps) {
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, holder[0], Looper.getMainLooper());
+            }
         } catch (Exception e) {
             Log.w(Util.TAG, "locateOnce gps", e);
         }
         try {
-            if (net) lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 1000, 0, holder[0], Looper.getMainLooper());
+            if (net) {
+                lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 1000, 0, holder[0], Looper.getMainLooper());
+            }
         } catch (Exception e) {
             Log.w(Util.TAG, "locateOnce red", e);
         }
@@ -408,10 +494,12 @@ public class MainActivity extends Activity {
     }
 
     /* ---------------- Puente JavaScript ---------------- */
-
     private class Bridge {
+
         @JavascriptInterface
-        public String appVersion() { return "2.0.0"; }
+        public String appVersion() {
+            return "2.0.0";
+        }
 
         @JavascriptInterface
         public String loadState() {
@@ -420,12 +508,16 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void saveState(String json) {
-            if (json == null || json.length() > 2_000_000) return;
+            if (json == null || json.length() > 2_000_000) {
+                return;
+            }
             getSharedPreferences("ts_app", MODE_PRIVATE).edit().putString("state", json).apply();
         }
 
         @JavascriptInterface
-        public String permissionStatus() { return permissionJson().toString(); }
+        public String permissionStatus() {
+            return permissionJson().toString();
+        }
 
         @JavascriptInterface
         public void requestPermissions(final String cbId, String listJson) {
@@ -446,7 +538,11 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {
             }
             final List<String> missing = new ArrayList<>();
-            for (String p : perms) if (!Util.has(MainActivity.this, p)) missing.add(p);
+            for (String p : perms) {
+                if (!Util.has(MainActivity.this, p)) {
+                    missing.add(p);
+                }
+            }
             if (missing.isEmpty()) {
                 callback(cbId, true, permissionJson(), null);
                 return;
@@ -454,7 +550,9 @@ public class MainActivity extends Activity {
             ui.post(new Runnable() {
                 @Override
                 public void run() {
-                    if (pendingPermCb != null) callback(pendingPermCb, true, permissionJson(), null);
+                    if (pendingPermCb != null) {
+                        callback(pendingPermCb, true, permissionJson(), null);
+                    }
                     pendingPermCb = cbId;
                     MainActivity.this.requestPermissions(missing.toArray(new String[0]), REQ_PERMS);
                 }
@@ -465,7 +563,9 @@ public class MainActivity extends Activity {
         public void getLocation(final String cbId) {
             ui.post(new Runnable() {
                 @Override
-                public void run() { locateOnce(cbId); }
+                public void run() {
+                    locateOnce(cbId);
+                }
             });
         }
 
@@ -479,7 +579,11 @@ public class MainActivity extends Activity {
                         URL u = new URL(url);
                         boolean allowed = "https".equals(u.getProtocol());
                         boolean hostOk = false;
-                        for (String h : ALLOWED_HOSTS) if (h.equals(u.getHost())) hostOk = true;
+                        for (String h : ALLOWED_HOSTS) {
+                            if (h.equals(u.getHost())) {
+                                hostOk = true;
+                            }
+                        }
                         if (!allowed || !hostOk) {
                             callback(cbId, false, null, "host-no-permitido");
                             return;
@@ -495,7 +599,9 @@ public class MainActivity extends Activity {
                         if (in != null) {
                             byte[] buf = new byte[8192];
                             int n;
-                            while ((n = in.read(buf)) > 0 && out.size() < 1_000_000) out.write(buf, 0, n);
+                            while ((n = in.read(buf)) > 0 && out.size() < 1_000_000) {
+                                out.write(buf, 0, n);
+                            }
                             in.close();
                         }
                         JSONObject d = new JSONObject();
@@ -505,7 +611,9 @@ public class MainActivity extends Activity {
                     } catch (Exception e) {
                         callback(cbId, false, null, "red");
                     } finally {
-                        if (con != null) con.disconnect();
+                        if (con != null) {
+                            con.disconnect();
+                        }
                     }
                 }
             }).start();
@@ -518,7 +626,9 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 return "error:" + getString(R.string.err_trip_data);
             }
-            if (!Util.hasLocation(MainActivity.this)) return "error:" + getString(R.string.err_no_location_perm);
+            if (!Util.hasLocation(MainActivity.this)) {
+                return "error:" + getString(R.string.err_no_location_perm);
+            }
             TripStore.startNew(MainActivity.this, payload);
             try {
                 Intent i = new Intent(MainActivity.this, TripService.class);
@@ -534,27 +644,41 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public String tripAction(String action) {
-            if (action == null) return "no";
+            if (action == null) {
+                return "no";
+            }
             try {
                 if (action.startsWith("delay:")) {
                     String[] parts = action.split(":");
                     long expectedAt = Long.parseLong(parts[1]);
                     long lateAt = Long.parseLong(parts[2]);
                     JSONObject p = TripStore.payloadJson(MainActivity.this);
-                    if (p == null) return "no";
+                    if (p == null) {
+                        return "no";
+                    }
                     p.put("lateAt", lateAt);
                     p.put("expectedAt", expectedAt);
                     SharedPreferences.Editor e = TripStore.prefs(MainActivity.this).edit();
                     e.putString("payload", p.toString()).putBoolean("lateNotified", false).commit();
-                    if (TripService.isAlive()) sendService(TripService.ACTION_UPDATE);
+                    if (TripService.isAlive()) {
+                        sendService(TripService.ACTION_UPDATE);
+                    }
                     return "ok";
                 }
                 if (!TripService.isAlive() || !TripStore.running(MainActivity.this)) {
-                    if ("cancel".equals(action)) TripStore.markStopped(MainActivity.this, System.currentTimeMillis());
+                    if ("cancel".equals(action)) {
+                        TripStore.markStopped(MainActivity.this, System.currentTimeMillis());
+                    }
                     return "no";
                 }
-                if ("arrive".equals(action)) { sendService(TripService.ACTION_ARRIVE); return "ok"; }
-                if ("cancel".equals(action)) { sendService(TripService.ACTION_CANCEL); return "ok"; }
+                if ("arrive".equals(action)) {
+                    sendService(TripService.ACTION_ARRIVE);
+                    return "ok";
+                }
+                if ("cancel".equals(action)) {
+                    sendService(TripService.ACTION_CANCEL);
+                    return "ok";
+                }
             } catch (Exception e) {
                 Log.w(Util.TAG, "tripAction", e);
             }
@@ -562,14 +686,18 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public String tripStatus() { return TripStore.statusAndDrain(MainActivity.this); }
+        public String tripStatus() {
+            return TripStore.statusAndDrain(MainActivity.this);
+        }
 
         @JavascriptInterface
         public void sendSms(final String cbId, String phonesJson, final String text) {
             final List<String> phones = new ArrayList<>();
             try {
                 JSONArray arr = new JSONArray(phonesJson);
-                for (int i = 0; i < arr.length(); i++) phones.add(arr.optString(i));
+                for (int i = 0; i < arr.length(); i++) {
+                    phones.add(arr.optString(i));
+                }
             } catch (Exception ignored) {
             }
             if (!Util.has(MainActivity.this, Manifest.permission.SEND_SMS)) {
@@ -581,14 +709,19 @@ public class MainActivity extends Activity {
                 public void run() {
                     int sent = Util.sendSms(MainActivity.this, phones, text);
                     JSONObject d = new JSONObject();
-                    try { d.put("sent", sent); } catch (Exception ignored) { }
+                    try {
+                        d.put("sent", sent);
+                    } catch (Exception ignored) {
+                    }
                     callback(cbId, sent > 0, d, sent > 0 ? null : "no-enviado");
                 }
             }).start();
         }
 
         @JavascriptInterface
-        public void whatsapp(String phone, String text) { Util.openWhatsApp(MainActivity.this, phone, text); }
+        public void whatsapp(String phone, String text) {
+            Util.openWhatsApp(MainActivity.this, phone, text);
+        }
 
         @JavascriptInterface
         public void share(String text) {
@@ -597,7 +730,11 @@ public class MainActivity extends Activity {
             i.putExtra(Intent.EXTRA_TEXT, text);
             Intent chooser = Intent.createChooser(i, getString(R.string.share_with));
             chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            try { startActivity(chooser); } catch (Exception e) { toast(getString(R.string.err_share)); }
+            try {
+                startActivity(chooser);
+            } catch (Exception e) {
+                toast(getString(R.string.err_share));
+            }
         }
 
         @JavascriptInterface
@@ -605,12 +742,18 @@ public class MainActivity extends Activity {
             String digits = phone == null ? "" : phone.replaceAll("[^0-9+]", "");
             Intent i = new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + digits));
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            try { startActivity(i); } catch (Exception e) { toast(getString(R.string.err_dialer)); }
+            try {
+                startActivity(i);
+            } catch (Exception e) {
+                toast(getString(R.string.err_dialer));
+            }
         }
 
         @JavascriptInterface
         public void openUrl(String url) {
-            if (url == null || !(url.startsWith("https://") || url.startsWith("geo:"))) return;
+            if (url == null || !(url.startsWith("https://") || url.startsWith("geo:"))) {
+                return;
+            }
             openExternal(Uri.parse(url));
         }
 
@@ -621,11 +764,15 @@ public class MainActivity extends Activity {
                 if (patternJson.trim().startsWith("[")) {
                     JSONArray arr = new JSONArray(patternJson);
                     p = new long[arr.length()];
-                    for (int i = 0; i < arr.length(); i++) p[i] = Math.min(2000, arr.optLong(i));
+                    for (int i = 0; i < arr.length(); i++) {
+                        p[i] = Math.min(2000, arr.optLong(i));
+                    }
                 } else {
                     p = new long[]{Math.min(2000, Long.parseLong(patternJson.trim()))};
                 }
-                if (p.length > 0) Util.vibrate(MainActivity.this, p);
+                if (p.length > 0) {
+                    Util.vibrate(MainActivity.this, p);
+                }
             } catch (Exception ignored) {
             }
         }
@@ -640,8 +787,11 @@ public class MainActivity extends Activity {
             ui.post(new Runnable() {
                 @Override
                 public void run() {
-                    if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                    else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    if (on) {
+                        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    } else {
+                        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    }
                 }
             });
         }
@@ -649,7 +799,9 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void copy(String text) {
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("SafeGo", text));
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("SafeGo", text));
+            }
         }
 
         /* ---------- Ubicación en vivo (canal cifrado en ntfy.sh) ---------- */
@@ -664,7 +816,9 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void liveConfig(String topic, String key, boolean on) {
-            if (!LiveShare.validTopic(topic) || key == null || key.length() < 40) on = false;
+            if (!LiveShare.validTopic(topic) || key == null || key.length() < 40) {
+                on = false;
+            }
             LiveShare.saveConfig(MainActivity.this, topic, key, on);
         }
 
@@ -683,20 +837,29 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public boolean isOnline() { return Util.isOnline(MainActivity.this); }
+        public boolean isOnline() {
+            return Util.isOnline(MainActivity.this);
+        }
 
         @JavascriptInterface
         public void openAppSettings() {
             Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            try { startActivity(i); } catch (Exception ignored) { }
+            try {
+                startActivity(i);
+            } catch (Exception ignored) {
+            }
         }
 
         @JavascriptInterface
         public void openBatterySettings() {
             Intent i = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            try { startActivity(i); } catch (Exception e) { openAppSettings(); }
+            try {
+                startActivity(i);
+            } catch (Exception e) {
+                openAppSettings();
+            }
         }
 
         @JavascriptInterface

@@ -1,0 +1,167 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function authEmail() {
+      return request.auth.token.email;
+    }
+
+    function parentExists(uid) {
+      return exists(/databases/$(database)/documents/users/$(uid))
+        && get(/databases/$(database)/documents/users/$(uid)).data.role == 'parent';
+    }
+
+    function parentExistsAfter(uid) {
+      return existsAfter(/databases/$(database)/documents/users/$(uid))
+        && getAfter(/databases/$(database)/documents/users/$(uid)).data.role == 'parent';
+    }
+
+    function validStudentProfile(uid) {
+      let data = request.resource.data;
+      let invitePath = /databases/$(database)/documents/invites/$(data.inviteId);
+      let childPath = /databases/$(database)/documents/children/$(data.childId);
+      return data.role == 'student'
+        && data.email == authEmail()
+        && data.inviteId is string
+        && data.childId is string
+        && existsAfter(invitePath)
+        && existsAfter(childPath)
+        && getAfter(invitePath).data.claimedBy == uid
+        && getAfter(invitePath).data.email == authEmail()
+        && getAfter(childPath).data.studentUid == uid
+        && getAfter(childPath).data.status == 'linked'
+        && getAfter(childPath).data.email == authEmail()
+        && getAfter(childPath).data.parentUid == data.parentUid
+        && getAfter(childPath).data.name == data.name
+        && parentExists(data.parentUid);
+    }
+
+    function validNewUser(uid) {
+      let data = request.resource.data;
+      return signedIn()
+        && request.auth.uid == uid
+        && data.email == authEmail()
+        && data.name is string
+        && data.name.size() >= 2
+        && data.createdAt == request.time
+        && ((data.role == 'parent' && data.keys().hasOnly(['role', 'name', 'email', 'createdAt']))
+          || (data.role == 'adult' && data.keys().hasOnly(['role', 'name', 'email', 'createdAt']))
+          || (data.role == 'student'
+            && data.keys().hasOnly(['role', 'name', 'email', 'parentUid', 'childId', 'inviteId', 'createdAt'])
+            && validStudentProfile(uid)));
+    }
+
+    function validInviteData(inviteId, data) {
+      let childPath = /databases/$(database)/documents/children/$(data.childId);
+      return data.parentUid == request.auth.uid
+        && parentExistsAfter(request.auth.uid)
+        && data.childId is string
+        && data.email is string
+        && data.expiresAt is timestamp
+        && data.expiresAt > request.time
+        && data.claimedBy == null
+        && data.usedAt == null
+        && data.revokedAt == null
+        && inviteId.matches('^[a-f0-9]{64}$')
+        && existsAfter(childPath)
+        && getAfter(childPath).data.parentUid == request.auth.uid
+        && getAfter(childPath).data.email == data.email
+        && getAfter(childPath).data.status == 'pending'
+        && getAfter(childPath).data.activeInviteHash == inviteId;
+    }
+
+    function validParentChildCreate(childId, data) {
+      return signedIn()
+        && data.parentUid == request.auth.uid
+        && parentExistsAfter(request.auth.uid)
+        && data.name is string
+        && data.email is string
+        && data.birthDate is string
+        && data.status == 'pending'
+        && data.studentUid == null
+        && data.activeInviteHash is string
+        && data.activeInviteHash.matches('^[a-f0-9]{64}$');
+    }
+
+    function validParentChildUpdate() {
+      let data = request.resource.data;
+      return signedIn()
+        && resource.data.parentUid == request.auth.uid
+        && parentExists(request.auth.uid)
+        && resource.data.status == 'pending'
+        && data.diff(resource.data).affectedKeys().hasOnly(['activeInviteHash'])
+        && data.activeInviteHash is string
+        && data.activeInviteHash.matches('^[a-f0-9]{64}$');
+    }
+
+    function validStudentChildUpdate() {
+      let before = resource.data;
+      let after = request.resource.data;
+      let invitePath = /databases/$(database)/documents/invites/$(before.activeInviteHash);
+      return signedIn()
+        && before.status == 'pending'
+        && before.email == authEmail()
+        && after.diff(before).affectedKeys().hasOnly(['status', 'studentUid', 'activeInviteHash', 'birthDate'])
+        && after.status == 'linked'
+        && after.studentUid == request.auth.uid
+        && after.activeInviteHash == null
+        && !after.keys().hasAny(['birthDate'])
+        && existsAfter(invitePath)
+        && getAfter(invitePath).data.claimedBy == request.auth.uid
+        && getAfter(invitePath).data.email == authEmail()
+        && getAfter(invitePath).data.childId == resource.id;
+    }
+
+    function validInviteUpdate() {
+      let data = request.resource.data;
+      let parentRevoke = resource.data.parentUid == request.auth.uid
+        && parentExists(request.auth.uid)
+        && resource.data.claimedBy == null
+        && resource.data.usedAt == null
+        && data.diff(resource.data).affectedKeys().hasOnly(['revokedAt'])
+        && data.revokedAt == request.time;
+      let studentClaim = resource.data.email == authEmail()
+        && resource.data.claimedBy == null
+        && resource.data.usedAt == null
+        && resource.data.revokedAt == null
+        && resource.data.expiresAt > request.time
+        && data.diff(resource.data).affectedKeys().hasOnly(['claimedBy', 'usedAt'])
+        && data.claimedBy == request.auth.uid
+        && data.usedAt == request.time;
+      return signedIn() && (parentRevoke || studentClaim);
+    }
+
+    match /users/{userId} {
+      allow get: if signedIn() && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if validNewUser(userId);
+      allow update, delete: if false;
+    }
+
+    match /children/{childId} {
+      allow get, list: if signedIn()
+        && ((resource.data.parentUid == request.auth.uid && parentExists(request.auth.uid))
+          || resource.data.studentUid == request.auth.uid);
+      allow create: if validParentChildCreate(childId, request.resource.data);
+      allow update: if validParentChildUpdate() || validStudentChildUpdate();
+      allow delete: if false;
+    }
+
+    match /invites/{inviteId} {
+      allow get: if signedIn()
+        && ((resource.data.parentUid == request.auth.uid && parentExists(request.auth.uid))
+          || (resource.data.email == authEmail() && resource.data.claimedBy == null));
+      allow list: if signedIn() && resource.data.parentUid == request.auth.uid && parentExists(request.auth.uid);
+      allow create: if signedIn() && validInviteData(inviteId, request.resource.data);
+      allow update: if validInviteUpdate();
+      allow delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

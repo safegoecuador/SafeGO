@@ -130,6 +130,7 @@
     avoid: {}
   };
   var S;
+  var ACTIVE_STATE_UID = null;
   function defaultState() {
     return {
       v: 1, onboarded: false, role: 'estudiante',
@@ -140,10 +141,14 @@
       stats: { autoNotices: 0, manualNotices: 0 }
     };
   }
-  function loadState() {
+  function loadState(userId) {
     var raw = null;
-    try { if (IS_NATIVE && N.loadState) raw = N.loadState(); } catch (e) { raw = null; }
-    if (!raw) { try { raw = localStorage.getItem('ts_state'); } catch (e) { raw = null; } }
+    if (userId) {
+      try { raw = localStorage.getItem('ts_state_' + userId); } catch (e) { raw = null; }
+    } else {
+      try { if (IS_NATIVE && N.loadState) raw = N.loadState(); } catch (e) { raw = null; }
+      if (!raw) { try { raw = localStorage.getItem('ts_state'); } catch (e) { raw = null; } }
+    }
     var st = defaultState();
     if (raw) {
       try {
@@ -171,9 +176,13 @@
     var doSave = function () {
       if (S.history.length > 200) S.history = S.history.slice(0, 200);
       var json = JSON.stringify(S);
-      try { localStorage.setItem('ts_state', json); } catch (e) { /* almacenamiento lleno o bloqueado */ }
-      try { if (IS_NATIVE && N.saveState) N.saveState(json); } catch (e) { /* ignorar */ }
+      var userId = ACTIVE_STATE_UID || (AuthService && AuthService.user && AuthService.user.uid);
+      if (userId) {
+        try { localStorage.setItem('ts_state_' + userId, json); } catch (e) { /* almacenamiento lleno o bloqueado */ }
+      } else {
+        try { localStorage.setItem('ts_state', json); } catch (e) { /* almacenamiento lleno o bloqueado */ }
+        try { if (IS_NATIVE && N.saveState) N.saveState(json); } catch (e) { /* ignorar */ }
+      }
     };
     if (now) doSave(); else saveTimer = setTimeout(doSave, 250);
   }
-

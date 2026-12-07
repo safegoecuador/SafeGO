@@ -70,12 +70,12 @@
         [[7, '7 días'], [30, '30 días'], [90, '90 días'], [0, 'Nunca']].map(function (o) { return '<option value="' + o[0] + '" ' + (o[0] === days ? 'selected' : '') + '>' + o[1] + '</option>'; }).join('') + '</select>';
       return '<div class="card hero"><h3 style="color:#fff">Tú decides qué se comparte</h3><p class="sub">SafeGo avisa a la familia por SMS en los momentos que importan y, al iniciar un viaje, le envía el enlace para seguirlo en vivo. Solo durante el viaje.</p></div>' +
         '<div class="card"><h3>Qué datos usamos</h3><p class="sub">La ubicación del teléfono, solo durante un viaje que el estudiante inicia. Los nombres y teléfonos de los contactos de confianza, los lugares guardados y el historial de viajes.</p></div>' +
-        '<div class="card"><h3>Dónde se guardan</h3><p class="sub">Solo en este teléfono. No hay cuentas ni servidores de SafeGo, y los avisos salen por SMS desde este teléfono. El seguimiento en vivo se comparte durante cada viaje y viaja cifrado (AES-GCM) por ntfy.sh, que lo borra a las pocas horas; solo la familia tiene la clave. Se puede apagar en Familia.</p></div>' +
+        '<div class="card"><h3>Dónde se guardan</h3><p class="sub">La cuenta y las invitaciones familiares se administran con Firebase. Contactos, lugares e historial se guardan en este teléfono; los avisos salen por SMS desde aquí. El seguimiento en vivo se comparte durante cada viaje y viaja cifrado (AES-GCM) por ntfy.sh, que lo borra a las pocas horas; solo la familia tiene la clave. Se puede apagar en Familia.</p></div>' +
         '<div class="card"><h3>Consentimiento</h3><p class="sub">La ubicación de menores de edad es un dato sensible según la Ley Orgánica de Protección de Datos Personales del Ecuador. Los avisos automáticos solo se activan si el estudiante acepta en su propio teléfono y, si es menor de 18 años, con autorización de su representante. Se puede retirar en cualquier momento en Ajustes.</p>' +
         '<p class="sub small">Estado: ' + (consentOk() && S.consent ? 'aceptado el ' + fmtDate(S.consent.at) : (S.role === 'familia' ? 'modo familia' : 'no aceptado; tú envías cada mensaje')) + '</p></div>' +
         '<div class="card list"><div class="item"><div class="grow"><b>Borrar historial automáticamente</b><div class="sub small">Los viajes más antiguos se eliminan solos</div></div>' + sel + '</div></div>' +
         '<button class="btn btn-light block" id="pvPolicy">' + icon('book') + 'Ver la política de privacidad completa</button>' +
-        '<button class="btn btn-ghost block" id="pvReset" style="margin-top:8px;color:var(--primary)">' + icon('trash') + 'Borrar todos mis datos</button>';
+        '<button class="btn btn-ghost block" id="pvReset" style="margin-top:8px;color:var(--primary)">' + icon('trash') + 'Borrar datos de este teléfono</button>';
     },
     bind: function (root) {
       $('#pvDays', root).onchange = function (e) {
@@ -87,11 +87,21 @@
       $('#pvPolicy', root).onclick = function () { Bridge.openUrl(PRIVACY_URL); };
       $('#pvReset', root).onclick = function () {
         openSheet({
-          html: '<h3>¿Borrar todo?</h3><p class="sub">Se eliminarán contactos, lugares, historial y ajustes de este teléfono.</p><button class="btn block" id="y">Borrar todo</button><button class="btn btn-ghost block" data-close style="margin-top:8px">Cancelar</button>',
+          html: '<h3>¿Borrar datos locales?</h3><p class="sub">Se eliminarán contactos, lugares, historial y ajustes de este teléfono. Tu cuenta Firebase no se elimina.</p><button class="btn block" id="y">Borrar datos locales</button><button class="btn btn-ghost block" data-close style="margin-top:8px">Cancelar</button>',
           bind: function (r) {
             $('#y', r).onclick = function () {
               if (S.trip) Trip.cancel();
-              S = defaultState(); onbStep = 0; save(true); closeSheet(); stack = []; currentTab = 'home'; render();
+              var profile = AuthService.profile || {};
+              S = defaultState();
+              S.role = profile.role === 'parent' ? 'familia' : 'estudiante';
+              S.profile.name = profile.name || '';
+              S.profile.accountRole = profile.role || '';
+              S.onboarded = !!AuthService.user;
+              onbDraft.role = S.role;
+              save(true); closeSheet(); stack = []; currentTab = 'home'; render();
+              if (S.role !== 'familia') {
+                setTimeout(function () { openSheet(consentSheet(function () { render(); Tutorial.start(); })); }, 300);
+              } else Tutorial.start();
             };
           }
         });

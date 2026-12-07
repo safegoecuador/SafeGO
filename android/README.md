@@ -15,7 +15,7 @@
 - **Metro bajo tierra**: si se pierde el GPS cerca de una estación del Metro del viaje, la app lo marca «En el Metro, sin señal», mantiene la hora estimada, se lo indica a la familia en el mapa en vivo y retoma el seguimiento al salir.
 - **Demostración** (Inicio o Más): simula Casa → Colegio y, si escribes un celular de prueba, le llegan por SMS los avisos de «subió», «hizo transbordo» y «llegó». El número no se guarda.
 - **Pruebas reales** (Más › Pruebas reales): por cada viaje guarda si la llegada se detectó sola, cuántos avisos salieron, si llegó a tiempo, cuánta batería gastó y si pasó por el Metro sin GPS. «Compartir resultados» exporta un resumen y una tabla.
-- **Privacidad de menores (LOPDP)**: pantalla «Privacidad y datos», consentimiento que pide la autorización del representante si el estudiante es menor de 18 años, historial que se borra solo (30 días por defecto), botón para borrar todo y copia de seguridad de Android desactivada. Política pública en `privacidad/index.html`.
+- **Privacidad de menores (LOPDP)**: el alta local de estudiantes solicita la fecha de nacimiento (no se guarda) y, si son menores de 18 años, exige importar una invitación/código de configuración del perfil Familia antes de continuar. También hay consentimiento para compartir datos, historial que se borra solo (30 días por defecto), botón para borrar todo y copia de seguridad de Android desactivada. Política pública en `privacidad/index.html`.
 - **Lista para Google Play**: apunta a Android 16 (targetSdk 36), con diseño de borde a borde y gesto «atrás» predictivo. Además del APK se genera `SafeGo.aab` (Android App Bundle) firmado con la llave de subida. Ver `GOOGLE_PLAY.md`.
 - La página del mapa en vivo pasa al repositorio del equipo: `https://safegoecuador.github.io/SafeGO/vivo/`.
 
@@ -26,7 +26,7 @@
 - **Mapa OpenStreetMap** (Leaflet) con caché, búsqueda de direcciones (Nominatim) y rutas a pie (OSRM/FOSSGIS). Sin claves ni pagos.
 - **Viaje en curso** en segundo plano: vibra antes de cada estación donde bajas, avisa a la familia al subir y al cambiar de transporte, detecta la llegada y envía el SMS solo.
 - **Retraso, SOS, modo familia** (código de configuración), historial, modo discreto y tema oscuro.
-- **Consentimiento**: el estudiante ve qué se comparte y lo acepta (con su representante si es menor de edad); puede apagar los avisos y el mapa en vivo cuando quiera.
+- **Consentimiento**: el estudiante ve qué se comparte y lo acepta; puede apagar los avisos y el mapa en vivo cuando quiera.
 
 ## Ubicación en vivo: cómo funciona
 - El teléfono del estudiante cifra cada punto (AES-GCM de 256 bits) y lo publica en un canal de [ntfy.sh](https://ntfy.sh), servicio libre y de código abierto que solo reenvía mensajes y los borra a las pocas horas.
@@ -41,12 +41,16 @@
 Wikipedia «Trolebús de Quito» (paradas y circuitos); Extra.ec (circuitos de la Ecovía); Teleamazonas, El Comercio y El Diario (paradas del Corredor Sur Oriental, rutas al Metro, ruta al aeropuerto); Primicias (Corredor Central Norte, rutas que conectan con el Metro); guía de transporte de la USFQ. El detalle está en el encabezado de `app/assets/www/data.js`.
 
 ## Limitaciones conocidas
+- Las cuentas e invitaciones usan Firebase Authentication, Cloud Functions y Firestore. Hay que configurar un proyecto Firebase para activar el registro; las fechas de nacimiento se validan como datos declarados, no como identidad documental.
 - **Ubicaciones aproximadas**: los nombres y el orden de las paradas vienen de las fuentes, pero las coordenadas se ubicaron a mano sobre las avenidas (Quito no publica datos GTFS abiertos). Tiempos y horarios son estimados.
 - Las rutas de bus cambian con frecuencia; la app pide confirmar el letrero del bus.
 - No se ha probado todavía en un teléfono real; se probó en el navegador (Chromium) y el paquete se validó con bundletool. Prueben en al menos un teléfono con Android 15 o 16 antes de subirla.
 - WhatsApp no permite envío automático sin la API de pago; los avisos automáticos van por SMS. **Google Play restringe el permiso SEND_SMS**: hay que llenar la declaración de permisos y puede ser rechazada (detalles y plan B en `GOOGLE_PLAY.md`).
 - ntfy.sh público tiene límites de uso por día; con el ritmo de la app alcanza para varios viajes diarios. Para un despliegue grande conviene un servidor ntfy propio (solo cambia `LiveShare.HOST`).
 - Algunos teléfonos (Xiaomi, Huawei, Samsung) detienen apps en segundo plano: en Ajustes hay un botón para quitarla del ahorro de batería.
+
+## Cuentas Firebase
+El registro admite padre/madre/representante con hijos menores, estudiante con el correo personal y código que registró su padre, y adulto independiente (18+). Las contraseñas exigen 12 caracteres con mayúscula, minúscula, número y símbolo. La configuración, el despliegue y las limitaciones de edad/identidad están en [firebase/README.md](firebase/README.md). La app Android sirve sus recursos desde `https://appassets.androidplatform.net`; ese dominio debe autorizarse en Firebase Authentication.
 
 ## Compilar
 Sin Gradle ni Android Studio, con herramientas libres de Ubuntu:

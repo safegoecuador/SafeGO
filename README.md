@@ -1,4 +1,13 @@
 # SafeGo
+## Declaración del Proyecto
+- SafeGO es un proyecto con fines educativos desarrollado por estudiantes de la **Pontífice Universidad Católica del Ecuador** en la asignatura de **Emprendimiento Tecnológico**, todos los datos recolectados durante este proyectos serán destruidos una vez concluya el semestre.
+- En caso de tener dudas, por favor contactarse con los miembros del equipo:   
+  - [jfcaicedoe@puce.edu.ec](jfcaicedoe@puce.edu.ec)
+  - [jecaicedoe@puce.edu.ec](jecaicedoe@puce.edu.ec)
+  - [ajroserom@puce.edu.ec](ajroserom@puce.edu.ec)
+  - [exgarcia@puce.edu.ec](exgarcia@puce.edu.ec)
+- O con el porfesor responsable:
+  - [frodriguez@puce.edu.ec](frodriguez@puce.edu.ec)
 
 **Llegó bien. Sin llamadas.** SafeGo es un prototipo para ayudar a estudiantes y sus familias a planificar y acompañar viajes en transporte público en Quito.
 
@@ -47,7 +56,7 @@ Consulta [android/README.md](android/README.md) para los requisitos detallados, 
 
 ## Privacidad y limitaciones
 
-- No hay cuentas ni servidor propio que sincronice perfiles; parte de la información se conserva localmente en el teléfono.
+- Las cuentas, perfiles familiares e invitaciones usan Firebase; contactos, lugares e historial de viajes permanecen locales por usuario. El proyecto Firebase debe configurarse antes de habilitar el acceso real.
 - El seguimiento en vivo transmite puntos cifrados mediante el servicio público ntfy.sh. Comparte el enlace o código únicamente con personas de confianza; quien lo obtenga puede ver la ubicación mientras el canal siga activo.
 - La app necesita permisos de ubicación, notificaciones o SMS para las funciones correspondientes. El estudiante puede detener el uso compartido.
 - Las coordenadas de las paradas son aproximadas y los recorridos y tiempos pueden cambiar. Confirma la línea y el destino con fuentes oficiales antes de viajar.
@@ -59,6 +68,7 @@ Lee la [política de privacidad](privacidad/index.html) y la sección de limitac
 ## Tecnologías y datos
 
 - Java y WebView para la aplicación Android; HTML, CSS y JavaScript para las interfaces.
+- Firebase Authentication, Cloud Functions y Firestore para cuentas e invitaciones parentales.
 - OpenStreetMap y Leaflet para mapas; Nominatim para búsqueda y OSRM/FOSSGIS para rutas peatonales.
 - Datos de transporte compilados en `android/app/assets/www/data.js`; el propio archivo documenta las fuentes. Los puntos de parada se basan en OpenStreetMap.
 - GitHub Pages y GitHub Actions para publicar el sitio.

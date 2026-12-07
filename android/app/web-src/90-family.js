@@ -23,6 +23,7 @@
       h += '<h2>Sincronizar con la familia</h2><div class="card list">' +
         navItem('setup', 'key', S.role === 'familia' ? 'Crear código para el estudiante' : 'Compartir mi configuración', 'Contactos y lugares en un código para pegar en otro teléfono.') +
         '<div class="item" id="importBtn" role="button"><div class="ic">' + icon('key') + '</div><div class="grow"><b>Importar un código</b><div class="sub small">Pega el código que te enviaron.</div></div><div class="chev">' + icon('chev') + '</div></div></div>';
+      h += '<div class="card list">' + navItem('account', 'users', 'Cuenta familiar', 'Perfiles, invitaciones y acceso') + '</div>';
       return h;
     },
     bind: function (root) {
@@ -77,6 +78,7 @@
   function makeCode(includeSelf) {
     var data = {
       v: 1,
+      r: S.role,
       s: S.role === 'familia' ? S.profile.studentName : S.profile.name,
       c: S.contacts.map(function (c) { return [c.name, c.phone, c.relation || '']; }),
       p: S.places.map(function (p) { return [p.name, +p.lat.toFixed(5), +p.lon.toFixed(5), p.kind || 'otro']; }),
@@ -113,6 +115,11 @@
     if (data.l && Live.validChannel(data.l[0], data.l[1])) { S.live = { topic: data.l[0], key: data.l[1] }; Live.sync(); }
     return { contacts: added, places: addedP, student: data.s };
   }
+  function isFamilyInvitation(data) {
+    if (!data || (data.r && data.r !== 'familia')) return false;
+    // Older family codes do not carry the role marker, but do include their live channel.
+    return !!(data.l && Live.validChannel(data.l[0], data.l[1]));
+  }
   function importSheet(fromOnboarding) {
     return {
       html: '<h3>Importar configuración</h3><p class="sub">Pega el código que empieza con <b>TS1:</b></p>' +
@@ -122,16 +129,18 @@
         $('#codeOk', root).onclick = function () {
           try {
             var data = readCode($('#codeIn', root).value);
+            if (fromOnboarding && (onbDraft.role !== 'estudiante' || !onbDraft.isMinor || !isFamilyInvitation(data))) {
+              throw new Error('Pídele a tu madre, padre o representante un código generado desde el perfil Familia.');
+            }
             var r = applyCode(data);
             if (fromOnboarding) {
               S.role = 'estudiante';
-              if (data.s) S.profile.name = String(data.s).slice(0, 40);
-              S.onboarded = !!S.profile.name;
-              if (!S.onboarded) { onbDraft.role = 'estudiante'; onbStep = 2; }
+              onbDraft.invited = true;
+              onbStep = 3;
             }
-            save(true); closeSheet(); render();
-            toast('Listo: ' + r.contacts + ' contacto(s) y ' + r.places + ' lugar(es) importados', 4000);
-            if (fromOnboarding && S.onboarded) setTimeout(function () { openSheet(consentSheet(function () { render(); Tutorial.start(); })); }, 400);
+            if (!fromOnboarding) save(true);
+            closeSheet(); render();
+            toast(fromOnboarding ? 'Invitación familiar importada' : 'Listo: ' + r.contacts + ' contacto(s) y ' + r.places + ' lugar(es) importados', 4000);
           } catch (e) { toast(e.message || 'Código no válido'); }
         };
       }

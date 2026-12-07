@@ -13,6 +13,7 @@
         '<div class="item" id="replayTut" role="button"><div class="ic">' + icon('info') + '</div><div class="grow"><b>Cómo usar la app</b><div class="sub small">Vuelve a ver el tutorial y los consejos</div></div><div class="chev">' + icon('chev') + '</div></div></div>' +
         '<div class="card list">' +
         navItem('settings', 'gear', 'Ajustes', 'Avisos, tolerancia, modo discreto, tema') +
+        navItem('account', 'users', 'Mi cuenta', 'Perfil, invitaciones y cerrar sesión') +
         navItem('privacy', 'shield', 'Privacidad y datos', 'Avisos sin vigilancia, consentimiento y borrado') +
         navItem('about', 'info', 'Acerca de SafeGo', 'Versión ' + VERSION + ' · créditos y datos') + '</div>';
     },
@@ -278,7 +279,7 @@
       return '<div class="card hero"><div class="logo" style="background:#fff;color:var(--primary)">SG</div><h1 style="margin-top:12px">SafeGo</h1><p class="sub">Versión ' + VERSION + ' · Llegó bien. Sin llamadas.</p></div>' +
         '<div class="card"><p>Reúne en una sola pantalla las rutas de Bus, Trolebús, Ecovía y Metro de Quito, y avisa a la familia cuando el estudiante llega a su centro de estudios.</p></div>' +
         '<div class="card"><h3>Equipo</h3><p class="sub">Fernando Caicedo · Esteban Caicedo · Anthony Rosero · Esteban García<br>Pontificia Universidad Católica del Ecuador · Emprendimiento Tecnológico</p></div>' +
-        '<div class="card"><h3>Datos y privacidad</h3><p class="sub">Tus contactos, lugares, historial y ubicación se guardan solo en este teléfono. Los avisos salen por SMS o WhatsApp desde tu teléfono. No hay cuentas ni servidores propios. Detalles en Más › Privacidad y datos.</p>' +
+        '<div class="card"><h3>Datos y privacidad</h3><p class="sub">La cuenta y las invitaciones familiares se administran con Firebase. Tus contactos, lugares e historial de viajes se guardan en este teléfono. Los avisos salen por SMS o WhatsApp desde tu teléfono. Detalles en Más › Privacidad y datos.</p>' +
         '<p class="sub">Las estaciones y los tiempos son aproximados y referenciales; no son datos oficiales ni en tiempo real.</p></div>' +
         '<div class="card"><h3>Créditos de código abierto</h3><p class="sub">Mapas © colaboradores de OpenStreetMap (ODbL). Biblioteca de mapas Leaflet (BSD-2). Búsqueda de direcciones: Nominatim. Rutas a pie: OSRM / FOSSGIS (routing.openstreetmap.de).</p></div>';
     }

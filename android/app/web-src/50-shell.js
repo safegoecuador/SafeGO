@@ -21,6 +21,7 @@
     if (!$('#sosOverlay').classList.contains('hidden')) { $('#sosCancel').click(); return true; }
     if (sheetOpen) { closeSheet(); return true; }
     if ($('#tutorial')) { Tutorial.close(); return true; }
+    if (!AuthService.user && AccountUi.screen !== 'welcome') { AccountUi.back(); render(); return true; }
     if (!S.onboarded && onbStep > 0) {
       onbStep = (onbStep === 5 && onbDraft.role === 'familia') ? 3 : onbStep - 1;
       render(); return true;
@@ -42,7 +43,8 @@
   function render() {
     applyTheme();
     var view = $('#view');
-    var onb = !S.onboarded;
+    var signedOut = !AuthService.user;
+    var onb = signedOut || !S.onboarded;
     $('#tabs').classList.toggle('hidden', onb);
     $('#sosTop').classList.toggle('hidden', onb);
     $$('#tabs .tab').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-tab') === currentTab); });
@@ -52,9 +54,10 @@
     else if (dot) dot.remove();
     document.body.classList.toggle('discreet', !!S.settings.discreet);
 
-    var name = onb ? 'onboarding' : (stack.length ? stack[stack.length - 1] : currentTab);
+    var name = signedOut ? 'auth' : (onb ? 'onboarding' : (stack.length ? stack[stack.length - 1] : currentTab));
     var v = VIEWS[name] || VIEWS.home;
-    $('#backBtn').classList.toggle('hidden', !(stack.length || (onb && onbStep > 0)));
+    var authBack = signedOut && AccountUi.screen !== 'welcome';
+    $('#backBtn').classList.toggle('hidden', signedOut ? !authBack : !(stack.length || (onb && onbStep > 0)));
     $('#title').textContent = v.title ? v.title() : 'SafeGo';
     Map.onClick = null;
     Map.mount(null);
